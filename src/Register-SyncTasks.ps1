@@ -4,7 +4,7 @@
 
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\src\Register-SyncTasks.ps1 -Role A [-ConfigPath <path>]
-    powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\src\Register-SyncTasks.ps1 -Role B [-ConfigPath <path>] [-PackagesTaskPrincipal SYSTEM|User] [-DotfilesUser <name>]
+    powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\src\Register-SyncTasks.ps1 -Role B [-ConfigPath <path>] [-PackagesTaskPrincipal SYSTEM|User] [-DotfilesUser <name>] [-Tasks All|Packages|Dotfiles] [-PackagesStartAt <datetime>] [-DotfilesStartAt <datetime>]
 
   -Role A: registers 'PakageSync-Export' - the daily 02:00 A-side export
     (Export-OfflineRepo.ps1). Runs as the current user with LogonType S4U
@@ -23,11 +23,13 @@
     directory <stateDir>\work.
 
     'PakageSync-Apply-Packages': SYSTEM (or -PackagesTaskPrincipal User),
-    AtStartup + every 4 h, highest privilege, -Category winget,pip,npm.
-    The SYSTEM auto bootstrap self-heal path also lives on this task.
+    AtStartup + every 4 h from 00:00, highest privilege,
+    -Category winget,pip,npm. The SYSTEM auto bootstrap self-heal path
+    also lives on this task.
     'PakageSync-Apply-Dotfiles': current user (or -DotfilesUser),
-    AtLogon + every 4 h, -Category dotfiles (USER-context apply - never
-    creates work copies, only consumes the newest .verified generation).
+    AtLogon + every 4 h from 02:00, -Category dotfiles (USER-context
+    apply - never creates work copies, only consumes the newest
+    .verified generation).
 
     -PackagesTaskPrincipal User fallback (documented; used when the SYSTEM
     context proves unusable for winget): the principal is the ADMIN account
@@ -37,6 +39,18 @@
     (New-ScheduledTaskTrigger -Once -At <start> -RepetitionInterval 4h
     -RepetitionDuration 3650d - PS 5.1 defaults repetition to 1 h when the
     duration is omitted, Oracle m3).
+
+    The two 4-hourly schedules MUST NOT share a start time: both tasks race
+    for the entry script's apply.lock, and with identical start times one
+    task wins every round so the other never runs. The defaults are
+    therefore staggered - Packages starts at 00:00 (fires 0/4/8/...),
+    Dotfiles at 02:00 (fires 2/6/10/...).
+
+    -Tasks All|Packages|Dotfiles (default All) registers only the selected
+    task(s) - e.g. re-register just the dotfiles task after changing
+    -DotfilesUser. -PackagesStartAt / -DotfilesStartAt override the
+    4-hourly start anchor of the respective task (only the time-of-day
+    matters for the repetition).
 
   Requires the bootstrap to have run first: <stateDir>\bin\launch-apply.ps1
   must exist (the tasks point at it) and the config's stateDir must resolve.
@@ -58,7 +72,22 @@ param(
     # registration; when B's daily user is NOT an administrator this must be
     # specified explicitly (single-user premise, Oracle m7).
     [Parameter(Mandatory = $false)]
-    [string]$DotfilesUser
+    [string]$DotfilesUser,
+
+    # Role B only: which of the two apply tasks to register. 'All' (default)
+    # registers both; 'Packages'/'Dotfiles' registers only that one.
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('All', 'Packages', 'Dotfiles')]
+    [string]$Tasks = 'All',
+
+    # Role B only: start anchors for the 4-hourly repetition of each task.
+    # Only the time-of-day matters. Defaults are staggered (Packages 00:00,
+    # Dotfiles 02:00) so the two tasks never race for apply.lock.
+    [Parameter(Mandatory = $false)]
+    [datetime]$PackagesStartAt = (Get-Date).Date,
+
+    [Parameter(Mandatory = $false)]
+    [datetime]$DotfilesStartAt = (Get-Date).Date.AddHours(2)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -152,7 +181,17 @@ function Register-OSyncTaskB {
         [string]$PackagesTaskPrincipal = 'SYSTEM',
 
         [Parameter(Mandatory = $false)]
-        [string]$DotfilesUser
+        [string]$DotfilesUser,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateSet('All', 'Packages', 'Dotfiles')]
+        [string]$Tasks = 'All',
+
+        [Parameter(Mandatory = $false)]
+        [datetime]$PackagesStartAt = (Get-Date).Date,
+
+        [Parameter(Mandatory = $false)]
+        [datetime]$DotfilesStartAt = (Get-Date).Date.AddHours(2)
     )
 
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
@@ -175,41 +214,62 @@ function Register-OSyncTaskB {
 
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 6) -MultipleInstances IgnoreNew
 
+    $registerPackages = ($Tasks -eq 'All' -or $Tasks -eq 'Packages')
+    $registerDotfiles = ($Tasks -eq 'All' -or $Tasks -eq 'Dotfiles')
+
+    # The two 4-hourly schedules race for the entry script's apply.lock; if
+    # their start anchors align modulo the 4 h interval one task wins every
+    # round and the other never runs. Warn loudly on such a configuration.
+    if ($registerPackages -and $registerDotfiles) {
+        $offsetHours = [Math]::Abs(($PackagesStartAt - $DotfilesStartAt).TotalHours) % 4
+        if ($offsetHours -lt 0.001 -or $offsetHours -gt 3.999) {
+            Write-Warning ("Register-SyncTasks -Role B: Packages start ({0:HH:mm}) and Dotfiles start ({1:HH:mm}) align on the 4-hour grid - the two tasks will race for apply.lock and one of them may never run. Stagger the start times (defaults: 00:00 / 02:00)." -f $PackagesStartAt, $DotfilesStartAt)
+        }
+    }
+
+    $registered = @()
+
     # --- PakageSync-Apply-Packages (SYSTEM or User fallback) ----------------
     # The launcher's -ScriptArgs is ValueFromRemainingArguments: the args are
     # passed UNNAMED after -ScriptRel so they bind as separate tokens (naming
     # -ScriptArgs makes PowerShell merge the comma-list into one token).
-    $packagesAction = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $workDir -Argument (
-        '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScriptRel "Invoke-OfflineApply.ps1" "-ConfigPath" "{1}" "-Category" "winget,pip,npm"' -f $launcher, $ConfigPath)
-    $packagesTriggers = @(
-        (New-ScheduledTaskTrigger -AtStartup),
-        (New-OSyncFourHourlyTrigger)
-    )
-    if ($PackagesTaskPrincipal -eq 'SYSTEM') {
-        $packagesPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    if ($registerPackages) {
+        $packagesAction = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $workDir -Argument (
+            '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScriptRel "Invoke-OfflineApply.ps1" "-ConfigPath" "{1}" "-Category" "winget,pip,npm"' -f $launcher, $ConfigPath)
+        $packagesTriggers = @(
+            (New-ScheduledTaskTrigger -AtStartup),
+            (New-OSyncFourHourlyTrigger -At $PackagesStartAt)
+        )
+        if ($PackagesTaskPrincipal -eq 'SYSTEM') {
+            $packagesPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        }
+        else {
+            # Fallback (Oracle m3): the ADMIN account performing the registration,
+            # S4U (runs whether or not the admin is logged on), RunLevel Highest.
+            $packagesPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
+        }
+        Register-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -Action $packagesAction -Trigger $packagesTriggers -Principal $packagesPrincipal -Settings $settings -Force | Out-Null
+        $registered += 'PakageSync-Apply-Packages'
     }
-    else {
-        # Fallback (Oracle m3): the ADMIN account performing the registration,
-        # S4U (runs whether or not the admin is logged on), RunLevel Highest.
-        $packagesPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
-    }
-    Register-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -Action $packagesAction -Trigger $packagesTriggers -Principal $packagesPrincipal -Settings $settings -Force | Out-Null
 
     # --- PakageSync-Apply-Dotfiles (current user / -DotfilesUser) -----------
-    if ([string]::IsNullOrWhiteSpace($DotfilesUser)) {
-        $DotfilesUser = "$env:USERDOMAIN\$env:USERNAME"
+    if ($registerDotfiles) {
+        if ([string]::IsNullOrWhiteSpace($DotfilesUser)) {
+            $DotfilesUser = "$env:USERDOMAIN\$env:USERNAME"
+        }
+        $dotfilesAction = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $workDir -Argument (
+            '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScriptRel "Invoke-OfflineApply.ps1" "-ConfigPath" "{1}" "-Category" "dotfiles"' -f $launcher, $ConfigPath)
+        $dotfilesTriggers = @(
+            (New-ScheduledTaskTrigger -AtLogOn -User $DotfilesUser),
+            (New-OSyncFourHourlyTrigger -At $DotfilesStartAt)
+        )
+        $dotfilesPrincipal = New-ScheduledTaskPrincipal -UserId $DotfilesUser -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName 'PakageSync-Apply-Dotfiles' -Action $dotfilesAction -Trigger $dotfilesTriggers -Principal $dotfilesPrincipal -Settings $settings -Force | Out-Null
+        $registered += 'PakageSync-Apply-Dotfiles'
     }
-    $dotfilesAction = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $workDir -Argument (
-        '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScriptRel "Invoke-OfflineApply.ps1" "-ConfigPath" "{1}" "-Category" "dotfiles"' -f $launcher, $ConfigPath)
-    $dotfilesTriggers = @(
-        (New-ScheduledTaskTrigger -AtLogOn -User $DotfilesUser),
-        (New-OSyncFourHourlyTrigger)
-    )
-    $dotfilesPrincipal = New-ScheduledTaskPrincipal -UserId $DotfilesUser -LogonType Interactive -RunLevel Highest
-    Register-ScheduledTask -TaskName 'PakageSync-Apply-Dotfiles' -Action $dotfilesAction -Trigger $dotfilesTriggers -Principal $dotfilesPrincipal -Settings $settings -Force | Out-Null
 
     # --- report --------------------------------------------------------------
-    foreach ($taskName in @('PakageSync-Apply-Packages', 'PakageSync-Apply-Dotfiles')) {
+    foreach ($taskName in $registered) {
         $task = Get-ScheduledTask -TaskName $taskName
         Write-Host "Registered scheduled task '$taskName':"
         Write-Host "  State:     $($task.State)"
@@ -223,5 +283,5 @@ function Register-OSyncTaskB {
 
 switch ($Role) {
     'A' { Register-OSyncTaskA -ConfigPath $ConfigPath }
-    'B' { Register-OSyncTaskB -ConfigPath $ConfigPath -PackagesTaskPrincipal $PackagesTaskPrincipal -DotfilesUser $DotfilesUser }
+    'B' { Register-OSyncTaskB -ConfigPath $ConfigPath -PackagesTaskPrincipal $PackagesTaskPrincipal -DotfilesUser $DotfilesUser -Tasks $Tasks -PackagesStartAt $PackagesStartAt -DotfilesStartAt $DotfilesStartAt }
 }

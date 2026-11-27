@@ -90,8 +90,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Install-Of
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Register-SyncTasks.ps1 -Role B
 ```
 
-   - `PakageSync-Apply-Packages`：SYSTEM 主体、每 4h + 开机、最高权限，`-Category winget,pip,npm`（自愈 bootstrap 也由它触发）。
-   - `PakageSync-Apply-Dotfiles`：当前用户、登录 + 每 4h，`-Category dotfiles`；若 B 日常用户不是管理员，用 `-DotfilesUser <name>` 显式指定（本方案为**单用户前提**）。
+   - `PakageSync-Apply-Packages`：SYSTEM 主体、每 4h（默认锚定 00:00，即 0/4/8… 时触发）+ 开机、最高权限，`-Category winget,pip,npm`（自愈 bootstrap 也由它触发）。
+   - `PakageSync-Apply-Dotfiles`：当前用户、登录 + 每 4h（默认锚定 02:00，即 2/6/10… 时触发，与 Packages 错开避免争抢 apply.lock），`-Category dotfiles`；若 B 日常用户不是管理员，用 `-DotfilesUser <name>` 显式指定（本方案为**单用户前提**）。
+   - 可用 `-Tasks Packages` 或 `-Tasks Dotfiles` 只注册其中一个任务（默认 `All` 两个都注册）；用 `-PackagesStartAt <时间>` / `-DotfilesStartAt <时间>` 自定义各自 4h 重复起点（仅时刻生效）。两个任务的起点在 4 小时网格上对齐时会输出警告（会争抢 apply.lock，导致其中一个任务永远无法执行）。
 5. （可选）手动触发一次全量 apply 验证：`powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Invoke-OfflineApply.ps1`。
 
 ### 3.3 降级路径：SYSTEM 主体 winget 不可用
@@ -103,6 +104,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Register-S
 ```
 
    - 降级语义钉死：主体 = 执行注册的管理员账户、LogonType S4U、RunLevel Highest。
+   - 若此前已注册过 Dotfiles 任务且无需变更，可加 `-Tasks Packages` 只重注册 Packages 任务。
 
 ## 四、清单编辑指南
 
