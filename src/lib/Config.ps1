@@ -8,7 +8,11 @@
     - schemaVersion == 1, role is "A" or "B",
     - httpPort / verdaccioPort / npm.aVerdaccioPort are integers 1..65535,
     - categories.{winget,pip,npm,dotfiles} are booleans,
-    - winget.scope in {machine,user}, winget.architecture in {x64,x86,arm64},
+    - winget.architecture in {x64,x86,arm64},
+      (winget.scope is NO LONGER a config key: the regular-package scope
+      policy is fixed user-first with a whitelisted machine retry, and the
+      runtime bootstrap is fixed machine - see the winget-user-first-scope-
+      migration change. The key is tolerated in old configs but never read.)
     - pip.downloadArgs is a non-empty array,
   and enforces the cross-field rule:
     categories.pip OR categories.npm enabled => categories.winget MUST be
@@ -82,7 +86,7 @@ function Get-OSyncConfig {
     $requiredKeys = @(
         'schemaVersion', 'role', 'repoRoot', 'stagingRoot', 'httpBind',
         'httpPort', 'verdaccioPort', 'npm.aVerdaccioPort', 'stateDir',
-        'winget.scope', 'winget.architecture',
+        'winget.architecture',
         'pip.downloadArgs', 'pip.upgradeOnApply', 'pip.allowSdist',
         'paths.wingetWhitelist', 'paths.runtimeWhitelist', 'paths.requirements',
         'paths.npmList', 'paths.dotfilesSource',
@@ -122,9 +126,11 @@ function Get-OSyncConfig {
     Assert-OPort -Value $config.npm.aVerdaccioPort -Key 'npm.aVerdaccioPort'
 
     # --- winget settings ---
-    if ($config.winget.scope -notin @('machine', 'user')) {
-        throw "Get-OSyncConfig: config key 'winget.scope' must be 'machine' or 'user'; got '$($config.winget.scope)'."
-    }
+    # winget.scope is deliberately NOT validated (and not required): the
+    # preferred-scope concept was removed - regular packages are user-first
+    # and the runtime bootstrap is machine. Old locally-owned B configs may
+    # still carry the key; ConvertFrom-Json leaves it on the object where it
+    # is simply never read (tolerated, never enforced).
     if ($config.winget.architecture -notin @('x64', 'x86', 'arm64')) {
         throw "Get-OSyncConfig: config key 'winget.architecture' must be one of x64/x86/arm64; got '$($config.winget.architecture)'."
     }

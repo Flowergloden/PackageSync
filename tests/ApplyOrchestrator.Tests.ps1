@@ -230,7 +230,9 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' `
             -Sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -Config $cfg | Out-Null
         Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
-        Mock Test-OSyncWingetPackageInstalled { $false }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'not-installed'; User = 'absent'; Machine = 'absent' }
+        }
         $script:ApplyCalls = @()
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
@@ -256,7 +258,9 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         Start-Sleep -Milliseconds 1100
         $null = Publish-OSyncIndex -StagingDir $repo
         Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
-        Mock Test-OSyncWingetPackageInstalled { $false }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'not-installed'; User = 'absent'; Machine = 'absent' }
+        }
         $script:ApplyCalls = @()
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
@@ -266,6 +270,130 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $script:ApplyCalls | Should -Contain "winget:$($result.generation)"
         $result.copyPlans.winget.mode | Should -Be 'full'
         $result.copyPlans.winget.fallbackReason | Should -BeLike '*not installed*content-equivalent*'
+    }
+
+    It 'does NOT no-op the same generation when a recorded package drifted to machine scope' {
+        $repo = Join-Path $TestDrive 'r2-drift-scope'
+        $ts = & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 's2-drift-scope'
+        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        & $script:SeedBootstrapped $cfg $repo
+        $null = Invoke-OSyncApply -Config $cfg -Category @('winget', 'pip', 'npm')
+        $null = Invoke-OSyncApply -Config $cfg -Category @('dotfiles')
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' `
+            -Sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -Config $cfg | Out-Null
+        Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'machine'; User = 'absent'; Machine = 'present' }
+        }
+        $script:ApplyCalls = @()
+
+        $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
+
+        $result.outcome | Should -Be 'ok'
+        $result.pendingCategories | Should -Be @('winget')
+        $script:ApplyCalls | Should -Contain "winget:$($result.generation)"
+        $result.copyPlans.winget.mode | Should -Be 'full'
+        $result.copyPlans.winget.fallbackReason | Should -BeLike '*machine*'
+    }
+
+    It 'recognizes a DEFERRED winget round: lastApplied untouched, other categories continue, outcome is deferred (not ok, not failed)' {
+        $repo = Join-Path $TestDrive 'r2-deferred'
+        $ts1 = & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 's2-deferred'
+        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        & $script:SeedBootstrapped $cfg $repo
+        $null = Invoke-OSyncApply -Config $cfg -Category @('winget', 'pip', 'npm')
+        $null = Invoke-OSyncApply -Config $cfg -Category @('dotfiles')
+        # Force winget pending in the new generation: record a package and
+        # report machine-scope drift (content itself is equivalent).
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' `
+            -Sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -Config $cfg | Out-Null
+        Start-Sleep -Milliseconds 1100
+        $null = Publish-OSyncIndex -StagingDir $repo
+        Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'machine'; User = 'absent'; Machine = 'present' }
+        }
+        Mock Invoke-OSyncWingetApply {
+            return [pscustomobject]@{
+                status     = 'deferred'
+                category   = 'winget'
+                migrations = @([pscustomobject]@{ Id = 'pkg.a'; InstalledScope = 'machine'; TargetScope = 'user'; ScopeMigration = 'declined' })
+            }
+        }
+
+        $result = Invoke-OSyncApply -Config $cfg -Category @('winget', 'pip', 'npm')
+
+        $result.outcome | Should -Be 'deferred'
+        $result.categories['winget'].status | Should -Be 'deferred'
+        $result.categories['winget'].message | Should -BeLike '*pkg.a:declined*'
+        # winget lastApplied NOT advanced; pip/npm were not pending this round
+        # (content-equivalent) so theirs stay at ts1 as well.
+        $state = Get-OSyncState -Category winget -Config $cfg
+        $state.lastApplied.winget | Should -Be $ts1
+        $state.lastApplied.pip | Should -Be $ts1
+        $state.lastApplied.npm | Should -Be $ts1
+    }
+
+    It 'passes -NonInteractive through to the winget apply (scheduled-task semantics)' {
+        $repo = Join-Path $TestDrive 'r2-noninteractive'
+        $ts = & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 's2-noninteractive'
+        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        & $script:SeedBootstrapped $cfg $repo
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' `
+            -Sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -Config $cfg | Out-Null
+        Start-Sleep -Milliseconds 1100
+        $null = Publish-OSyncIndex -StagingDir $repo
+        Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'not-installed'; User = 'absent'; Machine = 'absent' }
+        }
+        $script:niValues = @()
+        Mock Invoke-OSyncWingetApply {
+            param($WorkDir, $Config, $WingetExePath, $NonInteractive)
+            $script:niValues += [bool]$NonInteractive
+            return [pscustomobject]@{ status = 'ok'; category = 'winget' }
+        }
+
+        $null = Invoke-OSyncApply -Config $cfg -Category @('winget') -NonInteractive
+        $script:niValues.Count | Should -Be 1
+        $script:niValues[0] | Should -Be $true
+
+        # New generation so the manual-default round actually applies again.
+        Start-Sleep -Milliseconds 1100
+        $null = Publish-OSyncIndex -StagingDir $repo
+        $script:niValues = @()
+        $null = Invoke-OSyncApply -Config $cfg -Category @('winget')
+        $script:niValues.Count | Should -Be 1
+        $script:niValues[0] | Should -Be $false
+    }
+
+    It 'distinguishes deferred from a HARD failure (status failed maps to category failed, not deferred)' {
+        $repo = Join-Path $TestDrive 'r2-hardfail'
+        $ts1 = & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 's2-hardfail'
+        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        & $script:SeedBootstrapped $cfg $repo
+        $null = Invoke-OSyncApply -Config $cfg -Category @('winget', 'pip', 'npm')
+        $null = Invoke-OSyncApply -Config $cfg -Category @('dotfiles')
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' `
+            -Sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -Config $cfg | Out-Null
+        Start-Sleep -Milliseconds 1100
+        $null = Publish-OSyncIndex -StagingDir $repo
+        Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'not-installed'; User = 'absent'; Machine = 'absent' }
+        }
+        Mock Invoke-OSyncWingetApply { return [pscustomobject]@{ status = 'failed'; category = 'winget' } }
+
+        $result = Invoke-OSyncApply -Config $cfg -Category @('winget', 'pip', 'npm')
+
+        $result.categories['winget'].status | Should -Be 'failed'
+        $result.outcome | Should -Not -Be 'deferred'
+        $state = Get-OSyncState -Category winget -Config $cfg
+        $state.lastApplied.winget | Should -Be $ts1
     }
 
     It 'judges ALL enabled categories when building the work copy (narrow -Category)' {
@@ -435,6 +563,31 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'work')) | Should -Be $false
         # Zero state changes.
         (Get-OSyncFileSha256 -Path $stateFile) | Should -Be $before
+    }
+
+    It 'WhatIf reports the live scope plan (would-migrate) with ZERO uninstall/install/sudo calls' {
+        $repo = Join-Path $TestDrive 'r9-scope'
+        $ts = & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 's9-scope'
+        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        & $script:SeedBootstrapped $cfg $repo
+        Mock Invoke-OSyncBootstrap { throw 'bootstrap must not run under WhatIf' }
+        Mock Invoke-OSyncWingetApply { throw 'no apply under WhatIf' }
+        Mock Invoke-OSyncPipApply { throw 'no apply under WhatIf' }
+        Mock Invoke-OSyncNpmApply { throw 'no apply under WhatIf' }
+        Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
+        Mock Get-OSyncWingetInstalledScope {
+            return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'machine'; User = 'absent'; Machine = 'present' }
+        }
+        Mock Invoke-OSyncWingetInstall { throw 'no winget mutations under WhatIf' }
+        Mock Invoke-OSyncWingetElevated { throw 'no sudo under WhatIf' }
+
+        $result = Invoke-OSyncApply -Config $cfg -Category @('winget') -WhatIf
+
+        $result.outcome | Should -Be 'ok'
+        $result.categories['winget'].message | Should -BeLike '*7zip.7zip*'
+        $result.categories['winget'].message | Should -BeLike '*WOULD MIGRATE machine*user*'
+        $result.generation | Should -BeNullOrEmpty
     }
 }
 

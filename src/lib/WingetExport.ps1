@@ -829,6 +829,91 @@ function Copy-OSyncWingetReusedPackage {
     return $true
 }
 
+function Get-OSyncWingetPreviousExportReport {
+    <#
+    .SYNOPSIS
+    Reads the LOCAL previous successful winget export report
+    (<stagingRoot>\<gen>\reports\winget-export-report.json), or $null when
+    there is none. The shared repo is never consulted: it does not publish
+    per-category reports, so its payloads carry no scope provenance.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Config
+    )
+
+    $stagingRootProp = $Config.PSObject.Properties['stagingRoot']
+    if ($null -eq $stagingRootProp -or [string]::IsNullOrWhiteSpace([string]$stagingRootProp.Value)) {
+        return $null
+    }
+    $generation = Get-OSyncLatestSuccessfulExport -StagingRoot ([string]$stagingRootProp.Value)
+    if ([string]::IsNullOrWhiteSpace($generation)) { return $null }
+    $reportPath = Join-Path $generation 'reports\winget-export-report.json'
+    if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) { return $null }
+    try {
+        $report = ConvertFrom-RcJson -Text ([System.IO.File]::ReadAllText($reportPath))
+        if ($null -eq $report -or $report -isnot [System.Collections.IDictionary]) { return $null }
+        return $report
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-OSyncWingetReuseProvenance {
+    <#
+    .SYNOPSIS
+    Scope provenance for a reuse candidate: proves from the LOCAL previous
+    export report (-Report, read once per round by the caller) that this
+    package's ScopeAttempts began with user and states the recorded actual
+    Scope. Returns @{ Scope; ScopeAttempts } or $null when unprovable.
+
+    .DESCRIPTION
+    Unprovable covers: no local report, an old report without the
+    Scope/ScopeAttempts fields, attempts that did not START with user, or a
+    recorded Scope that is not among the attempts. Those candidates fall
+    back to a real (user-first) download - one conservative re-download per
+    package; the new success generation then restores reuse.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        $Report,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Id
+    )
+
+    if ($null -eq $Report) { return $null }
+
+    $entry = $null
+    foreach ($listName in @('ok', 'reused')) {
+        if (-not $report.ContainsKey($listName)) { continue }
+        $list = @($report[$listName])
+        foreach ($item in $list) {
+            if ($null -ne $item -and $item -is [System.Collections.IDictionary] -and
+                [string]::Equals([string]$item['Id'], $Id, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $entry = $item
+                break
+            }
+        }
+        if ($null -ne $entry) { break }
+    }
+    if ($null -eq $entry) { return $null }
+
+    $scope = [string]$entry['Scope']
+    $attempts = @($entry['ScopeAttempts'] | ForEach-Object { [string]$_ })
+    if ([string]::IsNullOrWhiteSpace($scope) -or $attempts.Count -eq 0) { return $null }
+    # user-first proof: the attempts START with user and the recorded scope
+    # is one of the attempts actually performed.
+    if ($attempts[0] -ine 'user') { return $null }
+    if ($attempts -notcontains $scope) { return $null }
+
+    return [pscustomobject]@{ Scope = $scope; ScopeAttempts = $attempts }
+}
+
 function Export-OSyncWinget {
     <#
     .SYNOPSIS
@@ -842,16 +927,23 @@ function Export-OSyncWinget {
     INCREMENTAL (P1): a PINNED entry whose previous payload passes every gate
     is copied from the latest successful local export, with <repoRoot> as the
     fallback source, instead of being re-downloaded. Reused IDs are reported in
-    the report's reused array and count as ok for packages.txt. A reuse-check
-    failure in both sources falls back to a real download.
+    the report's reused array (with the provenance Scope/ScopeAttempts) and
+    count as ok for packages.txt. A reuse-check failure in both sources falls
+    back to a real download.
+
+    USER-FIRST SCOPE (winget-user-first-scope-migration): every regular
+    package downloads with --scope user first; ONLY a "no applicable
+    installer" result (and a manifest that does not itself forbid machine
+    scope) triggers ONE machine-scope retry, after clearing the partial
+    first-attempt directory. A first-attempt success never retries. The
+    removed config.winget.scope key is never read. ok/reused entries carry
+    the actual Scope and ScopeAttempts; failures keep ScopeAttempts too.
 
     Per-package download failures (non-zero exit, timeout, no manifest
     downloaded - including UA-403 blocks and nonexistent versions) are
     recorded in the report's failed array and processing CONTINUES with the
     next package. Transient download/service failures get 3 attempts total
-    with 5s and 15s backoff. When the configured machine scope has no
-    applicable installer, the same package is retried once with user scope
-    before it is recorded as failed. A rewrite/leak-assertion failure is a
+    with 5s and 15s backoff. A rewrite/leak-assertion failure is a
     tool bug, not a per-package condition, and throws the whole export.
 
     Returns the export report object and writes it locally to
@@ -892,12 +984,15 @@ function Export-OSyncWinget {
     $wingetDir = Join-Path $StagingDir 'winget'
     New-Item -ItemType Directory -Path $wingetDir -Force | Out-Null
 
-    $scope = [string]$Config.winget.scope
+    # USER-FIRST: regular packages always download with --scope user first;
+    # only the no-applicable-installer whitelist may escalate to ONE machine
+    # retry (see below). The removed config.winget.scope key is never read.
     $arch = [string]$Config.winget.architecture
     $httpBind = [string]$Config.httpBind
     $httpPort = [int]$Config.httpPort
 
     $okIds = @{}
+    $okScopes = @{}
     $failed = @()
     $reused = @()
 
@@ -910,6 +1005,10 @@ function Export-OSyncWinget {
         $wingetVersion = '(unknown)'
     }
 
+    # Read the LOCAL previous report ONCE per round; it backs both the reuse
+    # provenance gate and the reused-entry scope reporting.
+    $prevReport = Get-OSyncWingetPreviousExportReport -Config $Config
+
     foreach ($entry in $entries) {
         $pkgDir = Join-Path $wingetDir $entry.Id
 
@@ -920,21 +1019,42 @@ function Export-OSyncWinget {
         }
 
         # INCREMENTAL (P1): a pinned entry whose previous published payload is
-        # provably unchanged is reused instead of re-downloaded. Any failure
-        # inside the check falls back to a real download (fail-safe).
+        # provably unchanged AND provably user-first (scope provenance gate:
+        # the LOCAL previous export report must show ScopeAttempts starting
+        # with user) is reused instead of re-downloaded. An unprovable
+        # candidate - old report, no local report, shared-repo-only payload -
+        # conservatively falls back to ONE real user-first download; the new
+        # success generation then restores reuse.
+        $reuseProv = Get-OSyncWingetReuseProvenance -Report $prevReport -Id $entry.Id
         $reuseOk = $false
-        try {
-            $reuseOk = Copy-OSyncWingetReusedPackageLocalFirst -Entry $entry -PkgStagingDir $pkgDir -Config $Config
+        if ($null -ne $reuseProv) {
+            try {
+                $reuseOk = Copy-OSyncWingetReusedPackageLocalFirst -Entry $entry -PkgStagingDir $pkgDir -Config $Config
+            }
+            catch {
+                Write-OSyncLog -Category 'winget' -Level 'Warning' `
+                    -Message ("reuse check for {0} failed ({1}) - falling back to download" -f $entry.Id, $_.Exception.Message) `
+                    -Data @{ Id = $entry.Id; Error = $_.Exception.Message } -Config $Config | Out-Null
+                $reuseOk = $false
+            }
         }
-        catch {
-            Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                -Message ("reuse check for {0} failed ({1}) - falling back to download" -f $entry.Id, $_.Exception.Message) `
-                -Data @{ Id = $entry.Id; Error = $_.Exception.Message } -Config $Config | Out-Null
-            $reuseOk = $false
+        else {
+            Write-OSyncLog -Category 'winget' -Level 'Info' `
+                -Message ("winget package {0}: no user-first scope provenance in the local previous export report - re-downloading once instead of reusing" -f $entry.Id) `
+                -Data @{ Id = $entry.Id } -Config $Config | Out-Null
         }
         if ($reuseOk) {
             $okIds[$entry.Id.ToLowerInvariant()] = $entry
-            $reused += [pscustomobject]@{ Id = $entry.Id; Version = $entry.Version }
+            $okScopes[$entry.Id.ToLowerInvariant()] = @{
+                Scope         = $reuseProv.Scope
+                ScopeAttempts = @($reuseProv.ScopeAttempts)
+            }
+            $reused += [pscustomobject]@{
+                Id            = $entry.Id
+                Version       = $entry.Version
+                Scope         = $reuseProv.Scope
+                ScopeAttempts = @($reuseProv.ScopeAttempts)
+            }
             Write-OSyncLog -Category 'winget' -Level 'Info' `
                 -Message ("winget package {0}@{1} unchanged - reused previous published payload, download skipped" -f $entry.Id, $entry.Version) `
                 -Data @{ Id = $entry.Id; Version = $entry.Version } -Config $Config | Out-Null
@@ -948,8 +1068,9 @@ function Export-OSyncWinget {
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
 
         # --download-directory is quoted and placed LAST (also the contract
-        # for the fake winget used in unit tests).
-        $scopeUsed = $scope
+        # for the fake winget used in unit tests). USER-FIRST: the first
+        # attempt is always user scope.
+        $scopeUsed = 'user'
         $scopeAttempts = @($scopeUsed)
         $downloadArgs = @('download', '--id', $entry.Id, '-e')
         if ($null -ne $entry.Version -and $entry.Version.Trim().Length -gt 0) {
@@ -980,21 +1101,21 @@ function Export-OSyncWinget {
         $attemptOutputs = @($result.Output)
         $yamls = @(Get-ChildItem -LiteralPath $pkgDir -Recurse -Filter '*.yaml' -File -ErrorAction SilentlyContinue)
 
-        # A machine default is still the right choice for most packages.  If
-        # winget explicitly reports that no installer matches that scope,
-        # retry once as user scope so user-only/MSIX/AppX packages can be
-        # exported without weakening the global config for every package.
-        if ($scope -eq 'machine' -and
-            (Test-OSyncWingetNoApplicableInstaller -ExitCode $result.ExitCode -Output $result.Output)) {
+        # USER-FIRST escalation: only a "no applicable installer" result may
+        # retry once with machine scope - and never when the manifest itself
+        # forbids machine scope (explicit Scope: user, or MSIX/AppX), matching
+        # the apply-side gate.
+        if ((Test-OSyncWingetNoApplicableInstaller -ExitCode $result.ExitCode -Output $result.Output) -and
+            -not (Test-OSyncWingetNeedsUserScope -PackageDir $pkgDir)) {
             if (Test-Path -LiteralPath $pkgDir) {
                 Remove-Item -Recurse -Force -LiteralPath $pkgDir
             }
             New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
-            $scopeUsed = 'user'
+            $scopeUsed = 'machine'
             $scopeAttempts += $scopeUsed
             Write-OSyncLog -Category 'winget' -Level 'Info' `
-                -Message ("winget package {0} has no applicable installer at scope 'machine'; retrying with scope 'user'" -f $entry.Id) `
-                -Data @{ Id = $entry.Id; Version = $entry.Version; Scope = 'user'; PreviousExitCode = $result.ExitCode } -Config $Config | Out-Null
+                -Message ("winget package {0} has no applicable installer at scope 'user'; retrying once with scope 'machine'" -f $entry.Id) `
+                -Data @{ Id = $entry.Id; Version = $entry.Version; Scope = 'machine'; PreviousExitCode = $result.ExitCode } -Config $Config | Out-Null
 
             $downloadArgs = @('download', '--id', $entry.Id, '-e')
             if ($null -ne $entry.Version -and $entry.Version.Trim().Length -gt 0) {
@@ -1066,9 +1187,13 @@ function Export-OSyncWinget {
         }
 
         $okIds[$entry.Id.ToLowerInvariant()] = $entry
+        $okScopes[$entry.Id.ToLowerInvariant()] = @{
+            Scope         = $scopeUsed
+            ScopeAttempts = @($scopeAttempts)
+        }
         Write-OSyncLog -Category 'winget' -Level 'Info' `
-            -Message ("winget package {0} exported ({1} manifest(s) rewritten)" -f $entry.Id, $yamls.Count) `
-            -Data @{ Id = $entry.Id; Version = $entry.Version; Scope = $scopeUsed; DownloadAttempts = $totalDownloadAttempts; Manifests = $yamls.Count } -Config $Config | Out-Null
+            -Message ("winget package {0} exported ({1} manifest(s) rewritten, scope={2}, attempts={3})" -f $entry.Id, $yamls.Count, $scopeUsed, ($scopeAttempts -join '->')) `
+            -Data @{ Id = $entry.Id; Version = $entry.Version; Scope = $scopeUsed; ScopeAttempts = @($scopeAttempts); DownloadAttempts = $totalDownloadAttempts; Manifests = $yamls.Count } -Config $Config | Out-Null
     }
 
     # packages.txt: ONLY the IDs that downloaded successfully this round.
@@ -1083,7 +1208,13 @@ function Export-OSyncWinget {
     $okReport = @()
     foreach ($entry in $entries) {
         if ($okIds.ContainsKey($entry.Id.ToLowerInvariant())) {
-            $okReport += [pscustomobject]@{ Id = $entry.Id; Version = $entry.Version }
+            $prov = $okScopes[$entry.Id.ToLowerInvariant()]
+            $okReport += [pscustomobject]@{
+                Id            = $entry.Id
+                Version       = $entry.Version
+                Scope         = $prov.Scope
+                ScopeAttempts = @($prov.ScopeAttempts)
+            }
         }
     }
 

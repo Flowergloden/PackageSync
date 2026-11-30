@@ -420,7 +420,10 @@ function Invoke-OSyncRuntimeWingetExport {
     # (absent/false on B-side configs -> silent, same as WingetExport.ps1).
     $echoOn = ($null -ne $Config -and $Config.PSObject.Properties['consoleEcho'] -and [bool]$Config.consoleEcho)
 
-    $scope = [string]$Config.winget.scope
+    # Runtime payloads are FIXED to machine scope (same contract as the
+    # bootstrap install path, task 1.2): Python/Node must serve every user,
+    # and the removed config.winget.scope key is never read.
+    $scope = 'machine'
     $arch = [string]$Config.winget.architecture
     $httpBind = [string]$Config.httpBind
     $httpPort = [int]$Config.httpPort

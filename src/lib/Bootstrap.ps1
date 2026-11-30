@@ -54,9 +54,12 @@
       [3] Start-OSyncHttpServer -Root <bw> (config.httpPort) then for each
           <bw>\runtime\runtime-winget.txt entry:
               winget install --manifest <staged manifest-only flat dir>
-                  --scope <config.winget.scope> --architecture <config.winget.architecture>
+                  --scope machine --architecture <config.winget.architecture>
                   --accept-package-agreements --accept-source-agreements
                   --disable-interactivity
+          The runtime scope is FIXED to machine (winget-user-first-scope-
+          migration): Python/Node must land machine-wide for every user and
+          the removed config.winget.scope key must never weaken this.
           CRITICAL (todo-13 QA discovery): winget v1.29.290 `--manifest <dir>`
           REJECTS non-YAML files and subdirectories, so each package is
           staged manifest-only exactly like WingetApply.ps1 (reusing
@@ -858,7 +861,11 @@ function Invoke-OSyncBootstrapStepRuntimeWinget {
         throw ("Bootstrap.ps1 step 3: port-coupling guard failed - rewritten InstallerUrl '{0}' uses a port different from config.httpPort ({1})." -f $mismatch, $httpPort)
     }
 
-    $scope = [string]$Config.winget.scope
+    # Runtime bootstrap is FIXED to machine scope (winget-user-first-scope-
+    # migration): Python/Node must land machine-wide for every user, and the
+    # removed config.winget.scope key must not weaken this contract. The
+    # first (and only) attempt therefore always uses machine.
+    $scope = 'machine'
     $arch = [string]$Config.winget.architecture
 
     if ($WhatIf) {

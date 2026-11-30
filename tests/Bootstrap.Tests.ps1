@@ -428,9 +428,11 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
 
         $script:NewConfig = {
             param([string]$StateDir)
+            # Mirrors the shipped config: winget.scope no longer exists. The
+            # runtime install must be machine REGARDLESS of any legacy key.
             return [pscustomobject]@{ role = 'B'; stateDir = $StateDir; httpPort = 8788; verdaccioPort = 4873;
                 categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $true; dotfiles = $true };
-                winget = [pscustomobject]@{ scope = 'machine'; architecture = 'x64' } }
+                winget = [pscustomobject]@{ architecture = 'x64' } }
         }
         $script:NewWork = {
             param([string]$Root, [string[]]$Ids = @('Python.Python.3.12'))
@@ -447,15 +449,17 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         }
     }
 
-    It 'installs each runtime entry; exit 0 = ok and python/node paths are recorded' {
+    It 'installs each runtime entry with --scope machine on the first (and only) call; exit 0 = ok and python/node paths are recorded' {
         $root = Join-Path $TestDrive 'r1'
         & $script:NewWork $root
         $stateDir = Join-Path $TestDrive 'r1state'
         $cfg = & $script:NewConfig $stateDir
         $script:mockExit = 0
+        $script:capturedArgs = $null
+        $script:installCalls = 0
         Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
         Mock Stop-OSyncHttpServer { }
-        Mock Invoke-OSyncWingetInstall { return [pscustomobject]@{ ExitCode = $script:mockExit; TimedOut = $false; Output = 'mocked' } }
+        Mock Invoke-OSyncWingetInstall { param($WingetExe, $Arguments, $TimeoutMs) $script:capturedArgs = @($Arguments); $script:installCalls++; return [pscustomobject]@{ ExitCode = $script:mockExit; TimedOut = $false; Output = 'mocked' } }
         Mock Resolve-OSyncApplyPython { return 'C:\Python312\python.exe' }
         Mock Resolve-OSyncNodeInstallDir { return 'C:\Program Files\nodejs' }
 
@@ -463,9 +467,36 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
 
         $s.Status | Should -Be 'done'
         $s.Data.Installed.Count | Should -Be 1
+        # The runtime bootstrap is FIXED to machine scope: the very first
+        # invocation must already carry --scope machine (no user-first attempt).
+        $script:installCalls | Should -Be 1
+        ($script:capturedArgs -join ' ') | Should -BeLike '*--scope machine*'
+        # Machine PATH / interpreter resolution contract unchanged.
         $state = Get-OSyncState -Category winget -StateDir $stateDir
         $state.pythonExePath | Should -Be 'C:\Python312\python.exe'
         $state.nodeExePath | Should -Be 'C:\Program Files\nodejs\node.exe'
+    }
+
+    It 'keeps --scope machine even when a legacy config still carries winget.scope=user' {
+        $root = Join-Path $TestDrive 'r1b'
+        & $script:NewWork $root
+        $stateDir = Join-Path $TestDrive 'r1bstate'
+        $cfg = & $script:NewConfig $stateDir
+        # Old B configs may still hold the removed key; it must be ignored.
+        $cfg.winget | Add-Member -NotePropertyName scope -NotePropertyValue 'user' -Force
+        $script:mockExit = 0
+        $script:capturedArgs = $null
+        Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
+        Mock Stop-OSyncHttpServer { }
+        Mock Invoke-OSyncWingetInstall { param($WingetExe, $Arguments, $TimeoutMs) $script:capturedArgs = @($Arguments); return [pscustomobject]@{ ExitCode = $script:mockExit; TimedOut = $false; Output = 'mocked' } }
+        Mock Resolve-OSyncApplyPython { return 'C:\Python312\python.exe' }
+        Mock Resolve-OSyncNodeInstallDir { return 'C:\Program Files\nodejs' }
+
+        $s = Invoke-OSyncBootstrapStepRuntimeWinget -Config $cfg -Root $root -WingetExe 'C:\fake\winget.exe'
+
+        $s.Status | Should -Be 'done'
+        ($script:capturedArgs -join ' ') | Should -BeLike '*--scope machine*'
+        ($script:capturedArgs -join ' ') | Should -Not -BeLike '*--scope user*'
     }
 
     It 'a satisfied (non-zero) exit code in WingetSatisfiedExitCodes is ok' {

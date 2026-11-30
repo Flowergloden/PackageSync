@@ -47,6 +47,7 @@ Describe 'RuntimeExport' {
         # --- fake bun release zip (a real zip containing bun.exe, built via
         # System.IO.Compression - the download mock serves it on the bun URI) ---
         $script:FakeBunZip = Join-Path $TestDrive 'fake-bun.zip'
+        Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zipFs = [System.IO.Compression.ZipFile]::Open($script:FakeBunZip, [System.IO.Compression.ZipArchiveMode]::Create)
         try {

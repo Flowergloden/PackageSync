@@ -41,7 +41,9 @@ Describe 'OfflineSync config loading (Get-OSyncConfig)' {
             $config.categories.pip | Should -BeTrue
             $config.categories.npm | Should -BeTrue
             $config.categories.dotfiles | Should -BeTrue
-            $config.winget.scope | Should -Be 'machine'
+            # winget.scope is no longer a config key (user-first policy is
+            # fixed in code); the shipped config MUST NOT carry it.
+            $config.winget.PSObject.Properties['scope'] | Should -BeNullOrEmpty
             $config.winget.architecture | Should -Be 'x64'
             $config.pip.downloadArgs.Count | Should -BeGreaterThan 0
             $config.pip.upgradeOnApply | Should -BeTrue
@@ -129,6 +131,40 @@ Describe 'OfflineSync config loading (Get-OSyncConfig)' {
             try { Get-OSyncConfig -Path $bad } catch { $err = $_ }
             $err | Should -Not -BeNullOrEmpty
             $err.Exception.Message | Should -BeLike '*valid JSON*'
+        }
+    }
+
+    Context 'winget.scope legacy key (removed, tolerated)' {
+        It 'parses a new config WITHOUT the winget.scope key' {
+            $config = Get-OSyncConfig -Path $configPath
+            $config | Should -Not -BeNullOrEmpty
+            $config.winget.PSObject.Properties['scope'] | Should -BeNullOrEmpty
+            # The fixed policy lives in code, not config: architecture remains
+            # validated and present.
+            $config.winget.architecture | Should -Be 'x64'
+        }
+
+        It 'still parses an old config that keeps winget.scope: machine' {
+            $legacy = Join-Path $testRoot 'legacy-scope.json'
+            New-TestConfig -OutFile $legacy -Mutate { param($o)
+                $o.winget | Add-Member -NotePropertyName scope -NotePropertyValue 'machine' -Force
+            }
+            $config = Get-OSyncConfig -Path $legacy
+            $config | Should -Not -BeNullOrEmpty
+            $config.role | Should -Be 'A'
+            # The key is tolerated for backward compatibility but never read.
+            $config.winget.scope | Should -Be 'machine'
+            $config.winget.architecture | Should -Be 'x64'
+        }
+
+        It 'still parses an old config that keeps winget.scope: user' {
+            $legacy = Join-Path $testRoot 'legacy-scope-user.json'
+            New-TestConfig -OutFile $legacy -Mutate { param($o)
+                $o.winget | Add-Member -NotePropertyName scope -NotePropertyValue 'user' -Force
+            }
+            $config = Get-OSyncConfig -Path $legacy
+            $config | Should -Not -BeNullOrEmpty
+            $config.winget.scope | Should -Be 'user'
         }
     }
 

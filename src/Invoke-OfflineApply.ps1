@@ -3,7 +3,7 @@
   Invoke-OfflineApply.ps1 - B-side apply entry point.
 
   Usage:
-    powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\src\Invoke-OfflineApply.ps1 [-ConfigPath <path>] [-Category winget,pip,npm,dotfiles] [-WhatIf] [-SkipRuntime]
+    powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\src\Invoke-OfflineApply.ps1 [-ConfigPath <path>] [-Category winget,pip,npm,dotfiles] [-WhatIf] [-SkipRuntime] [-NonInteractive]
 
   Thin wrapper around Invoke-OSyncApply (src\lib\ApplyOrchestrator.ps1):
   imports the module relative to its own location, resolves the default
@@ -35,6 +35,11 @@
   is unaffected and always bootstraps (it has no Python/Node/Verdaccio and
   could not apply anything otherwise).
 
+  -NonInteractive marks the round as scheduled-task semantics (design #8):
+  winget scope migrations are deferred instead of prompting, and no
+  UAC-dependent path runs. The packages scheduled task sets it explicitly;
+  a manual interactive run omits it to confirm migrations per package.
+
   QA seams (production uses the defaults): -VerdaccioTaskName /
   -WingetSettingsTaskName let a QA run use clearly temp-named scheduled
   tasks so the A-side task store is never polluted with B-side service
@@ -50,6 +55,13 @@ param(
 
     [Parameter(Mandatory = $false)]
     [switch]$WhatIf,
+
+    # Scheduled-task semantics (design #8): the round NEVER prompts and never
+    # runs a UAC-dependent path; packages needing confirmation are deferred.
+    # The packages task registers this switch explicitly; a manual run omits
+    # it so an interactive session may confirm scope migrations.
+    [Parameter(Mandatory = $false)]
+    [switch]$NonInteractive,
 
     # Suppresses ONLY the runtime-drift-triggered bootstrap self-heal (a
     # never-bootstrapped machine still bootstraps - see Invoke-OSyncApply).
@@ -106,7 +118,7 @@ try {
 
     try {
         $result = Invoke-OSyncApply -Config $config -Category $categoryList -WhatIf:$WhatIf -SkipRuntime:$SkipRuntime `
-            -VerdaccioTaskName $VerdaccioTaskName -WingetSettingsTaskName $WingetSettingsTaskName
+            -NonInteractive:$NonInteractive -VerdaccioTaskName $VerdaccioTaskName -WingetSettingsTaskName $WingetSettingsTaskName
         Write-Host ("Invoke-OfflineApply: mode={0} outcome={1}" -f $result.mode, $result.outcome)
         if (-not [string]::IsNullOrWhiteSpace($result.skipReason)) {
             Write-Host ("  skip: {0}" -f $result.skipReason)
@@ -126,6 +138,10 @@ try {
             Write-Host ("  work cleanup: removed={0} generation(s)" -f $result.cleaned)
         }
         if ($result.outcome -eq 'failed') { exit 1 }
+        if ($result.outcome -eq 'deferred') {
+            Write-Host 'Invoke-OfflineApply: round DEFERRED - attention required (a category awaits manual confirmation; its lastApplied was NOT advanced). Rerun interactively to confirm the pending operations.' -ForegroundColor Yellow
+            exit 1
+        }
         exit 0
     }
     finally {

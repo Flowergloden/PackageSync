@@ -45,6 +45,15 @@ $script:WingetSuccessfulInstallExitCodes = @(
 
 $script:WingetSatisfiedExitCodes = @(0)
 
+# `winget list --id <Id> --exact --scope <scope>` on an ABSENT package exits
+# with this code (OBSERVED winget v1.29.380 on this machine, both scopes):
+# output is the localized "no installed package found" line (e.g. Chinese
+# 找不到与输入条件匹配的已安装程序包。) and exit -1978335212
+# (0x8A150014 NO_PACKAGES_FOUND per the house hex convention). The installed
+# scope classifier treats ONLY this non-zero code as a reliable "absent";
+# every other non-zero exit or a timeout makes the whole query unreliable.
+$script:WingetListNoPackagesFoundExitCode = -1978335212
+
 function Get-OSyncWingetExecutionAliasPath {
     <#
       Returns the App Execution Alias path exposed by the current Windows
@@ -273,9 +282,10 @@ function Test-OSyncWingetIsPortable {
     (`NestedInstallerType: portable`).  Both forms are matched at any
     indentation, mirroring Test-OSyncWingetNeedsUserScope's line-based scan.
 
-    This drives the B-side reactive machine->user scope fallback, so the gate is
-    deliberately narrow: every non-portable installer type (wix/msi/exe/inno/
-    burn/nullsoft/msix/appx/...) returns $false.
+    This drives the user->machine escalation whitelist (-IsPortable on
+    Test-OSyncWingetNeedsMachineScopeRetry), so the gate is deliberately
+    narrow: every non-portable installer type (wix/msi/exe/inno/burn/
+    nullsoft/msix/appx/...) returns $false.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -296,25 +306,241 @@ function Test-OSyncWingetIsPortable {
     return $false
 }
 
-function Test-OSyncWingetNeedsUserScopeRetry {
+function Resolve-OSyncWingetScopeProbe {
     <#
     .SYNOPSIS
-    Returns true when a failed winget install is worth retrying with user scope.
+    Classifies ONE `winget list --id <Id> --exact --scope <scope>` probe
+    result into present / absent / multiple / unknown.
 
     .DESCRIPTION
-    Only permission / portable-class failures qualify:
+    Reliability rules (winget-user-first-scope-migration):
+      - timeout                                  -> unknown (unreliable)
+      - exit 0, 1 exact-ID row                 -> present
+      - exit 0, 0 exact-ID rows                -> absent (defensive; a row
+                                                  count, never locale text)
+      - exit 0, >1 exact-ID rows               -> multiple (same ID listed
+                                                  several times in one scope)
+      - exit 0x8A150014 (-1978335212, OBSERVED
+        v1.29.380: "no installed package found",
+        any display language)                  -> absent
+      - any OTHER non-zero exit                -> unknown (unreliable)
 
-        -2147024891  0x80070005  E_ACCESSDENIED
-        -1978335150  0x8A150052  PORTABLE_INSTALL_FAILED
-        -1978335148  0x8A150054  PORTABLE_PACKAGE_ALREADY_EXISTS
-        -1978335145  0x8A150057  PORTABLE_UNINSTALL_FAILED
+    Any 'unknown' MUST NOT feed a destructive decision - the caller treats
+    it as attention-required/deferred.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Result,
 
-    The signed exit code is the primary signal.  A locale-tolerant text
-    fallback recognises the same conditions when winget renders a localized
-    message, because the CLI can emit localized text instead of the stable
-    code.  Deterministic failures (version not found / no applicable
-    installer) are deliberately NOT matched - retrying those with user scope
-    would only add a second meaningless failure.
+        [Parameter(Mandatory = $true)]
+        [string]$PackageId
+    )
+
+    if ($null -eq $Result -or [bool]$Result.TimedOut) { return 'unknown' }
+
+    if ([int]$Result.ExitCode -ne 0) {
+        if ([int]$Result.ExitCode -eq $script:WingetListNoPackagesFoundExitCode) {
+            return 'absent'
+        }
+        return 'unknown'
+    }
+
+    $output = [string]$Result.Output
+    if ([string]::IsNullOrWhiteSpace($output)) { return 'absent' }
+
+    # Count LINES carrying the exact ID. Line-based matching (split first)
+    # is used instead of a multiline `$`-anchored regex because winget writes
+    # CRLF to a redirected pipe and a `(?m)...[^\r\n]*$` pattern can never
+    # match a CRLF-terminated row (the \r is not consumable before $).
+    # OBSERVED consequence of the regex form: every installed package read
+    # as 'absent' even though the probe exited 0 with the ID row present.
+    $idPattern = '(?<![A-Za-z0-9])' + [regex]::Escape($PackageId) + '(?![A-Za-z0-9])'
+    $rows = 0
+    foreach ($line in ($output -split "\r?\n")) {
+        if ([regex]::IsMatch($line, $idPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            $rows++
+        }
+    }
+    if ($rows -gt 1) { return 'multiple' }
+    if ($rows -eq 1) { return 'present' }
+    return 'absent'
+}
+
+function Get-OSyncWingetInstalledScope {
+    <#
+    .SYNOPSIS
+    Authoritative per-package installed-scope detection: two exact
+    `winget list --id <Id> --exact --scope <user|machine>` probes (v1.29.380
+    supports --scope on list) merged into one classification.
+
+    .DESCRIPTION
+    Returns { Id, Status, User, Machine, UserExitCode, MachineExitCode,
+    UserTimedOut, MachineTimedOut } where Status is one of:
+      user          - exactly one exact-ID row in the user view, none in machine
+      machine       - the reverse
+      both          - exactly one row in EACH scope (never auto-uninstalled)
+      not-installed - both views reliably empty
+      multiple      - >1 exact-ID row in either scope (same-scope multi-instance)
+      unknown       - either probe timed out or failed with an unexpected
+                      exit code - NO destructive decision may be taken
+
+    The probes deliberately do NOT pass --source: installed-package listing
+    reads the local ARP data, and pinning a source drags source resolution
+    into the query - on an offline B that stalls every probe into a timeout
+    (observed as ALL packages reporting 'unknown'/'ambiguous'). The
+    per-probe exit codes / timeout flags travel with the result so the
+    caller can render an actionable attention message.
+
+    Live queries are authoritative (state 'scope' is diagnostic only).
+    -UserQueryResult / -MachineQueryResult are test seams: pass synthetic
+    probe results to exercise the merge logic without a real winget.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WingetExe,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [int]$TimeoutMs = 30000,
+
+        # Test seams (skip the real probe for that scope when supplied).
+        [Parameter(Mandatory = $false)]
+        $UserQueryResult = $null,
+
+        [Parameter(Mandatory = $false)]
+        $MachineQueryResult = $null
+    )
+
+    if ($null -eq $UserQueryResult) {
+        $UserQueryResult = Invoke-OSyncWingetInstall -WingetExe $WingetExe -Arguments @(
+            'list', '--id', $PackageId, '--exact', '--scope', 'user',
+            '--accept-source-agreements', '--disable-interactivity'
+        ) -TimeoutMs $TimeoutMs
+    }
+    if ($null -eq $MachineQueryResult) {
+        $MachineQueryResult = Invoke-OSyncWingetInstall -WingetExe $WingetExe -Arguments @(
+            'list', '--id', $PackageId, '--exact', '--scope', 'machine',
+            '--accept-source-agreements', '--disable-interactivity'
+        ) -TimeoutMs $TimeoutMs
+    }
+
+    $user = Resolve-OSyncWingetScopeProbe -Result $UserQueryResult -PackageId $PackageId
+    $machine = Resolve-OSyncWingetScopeProbe -Result $MachineQueryResult -PackageId $PackageId
+
+    $status = 'not-installed'
+    if ($user -eq 'unknown' -or $machine -eq 'unknown') {
+        $status = 'unknown'
+    }
+    elseif ($user -eq 'multiple' -or $machine -eq 'multiple') {
+        $status = 'multiple'
+    }
+    elseif ($user -eq 'present' -and $machine -eq 'present') { $status = 'both' }
+    elseif ($user -eq 'present') { $status = 'user' }
+    elseif ($machine -eq 'present') { $status = 'machine' }
+
+    return [pscustomobject]@{
+        Id             = $PackageId
+        Status         = $status
+        User           = $user
+        Machine        = $machine
+        UserExitCode   = [int]$UserQueryResult.ExitCode
+        MachineExitCode = [int]$MachineQueryResult.ExitCode
+        UserTimedOut   = [bool]$UserQueryResult.TimedOut
+        MachineTimedOut = [bool]$MachineQueryResult.TimedOut
+    }
+}
+
+function Test-OSyncWingetNeedsMachineScopeRetry {
+    <#
+    .SYNOPSIS
+    Returns true when a failed USER-scope winget install is worth retrying
+    once with MACHINE scope (the user-first escalation whitelist).
+
+    .DESCRIPTION
+    Regular packages start user-first; only an explicit scope-error
+    whitelist may escalate the single retry to machine:
+
+        ALL packages:
+            -1978335216  0x8A150010  no applicable installer (the user-scope
+                                       manifest set has no user installer)
+            -2147024891  0x80070005  E_ACCESSDENIED (needs HKLM/Program Files)
+
+        PORTABLE packages only (-IsPortable):
+            -1978335150  0x8A150052  PORTABLE_INSTALL_FAILED
+            -1978335148  0x8A150054  PORTABLE_PACKAGE_ALREADY_EXISTS
+            -1978335145  0x8A150057  PORTABLE_UNINSTALL_FAILED
+
+    The signed exit code is the primary signal; a locale-tolerant text
+    fallback recognises the same conditions when winget renders localized
+    prose. Deterministic failures (version not found / download failed /
+    generic installer 1603) are deliberately NOT matched - retrying those
+    with machine scope would only add a second meaningless failure.
+
+    CALLER GATES (not handled here): the caller must separately refuse the
+    machine retry for user-only manifests (Test-OSyncWingetNeedsUserScope:
+    explicit `Scope: user` or MSIX/AppX) and apply the portable set via
+    Test-OSyncWingetIsPortable before passing -IsPortable.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $false)]
+        [int]$ExitCode = 0,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$Output = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$IsPortable
+    )
+
+    if ($ExitCode -in @(
+            -1978335216, # 0x8A150010 no applicable installer
+            -2147024891  # 0x80070005 E_ACCESSDENIED
+        )) {
+        return $true
+    }
+
+    if ($IsPortable -and ($ExitCode -in @(
+                -1978335150, # 0x8A150052 PORTABLE_INSTALL_FAILED
+                -1978335148, # 0x8A150054 PORTABLE_PACKAGE_ALREADY_EXISTS
+                -1978335145  # 0x8A150057 PORTABLE_UNINSTALL_FAILED
+            ))) {
+        return $true
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
+
+    # No applicable installer (English / Chinese) or an explicit hex code.
+    if ($Output -match '(?i)no applicable installer|找不到适用的安装程序|0x8a150010') { return $true }
+    # Access denied (English / Chinese) or an explicit hex code.
+    if ($Output -match '(?i)access is denied|拒绝访问|0x80070005') { return $true }
+    if ($IsPortable -and $Output -match '(?i)0x8a150052|0x8a150054|0x8a150057') { return $true }
+
+    return $false
+}
+
+function Test-OSyncWingetPortableBrokenStateError {
+    <#
+    .SYNOPSIS
+    True when a failed winget install signals a portable-class BROKEN /
+    PARTIAL state that justifies ONE best-effort cleanup before the
+    whitelisted machine retry (design "健康迁移与残破状态清理分离").
+
+    .DESCRIPTION
+    Narrowly the three portable codes - 0x8A150052 PORTABLE_INSTALL_FAILED,
+    0x8A150054 PORTABLE_PACKAGE_ALREADY_EXISTS, 0x8A150057
+    PORTABLE_UNINSTALL_FAILED - plus their locale-tolerant hex text. A
+    no-applicable-installer or access-denied failure does NOT clean up: there
+    is no proven partial portable payload, and a healthy installed package
+    must never be touched without an explicit migration confirmation.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -328,22 +554,12 @@ function Test-OSyncWingetNeedsUserScopeRetry {
     )
 
     if ($ExitCode -in @(
-            -2147024891, # 0x80070005 E_ACCESSDENIED
             -1978335150, # 0x8A150052 PORTABLE_INSTALL_FAILED
             -1978335148, # 0x8A150054 PORTABLE_PACKAGE_ALREADY_EXISTS
             -1978335145  # 0x8A150057 PORTABLE_UNINSTALL_FAILED
         )) {
         return $true
     }
-
     if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
-
-    # Access denied (English / Chinese) or an explicit hex code in the text.
-    if ($Output -match '(?i)access is denied|拒绝访问|0x80070005') { return $true }
-    if ($Output -match '(?i)0x8a150052|0x8a150054|0x8a150057') { return $true }
-
-    # Portable install/uninstall failure rendered as localized prose.
-    if ($Output -match '(?i)portable' -and $Output -match '(?i)fail|失败|错误') { return $true }
-
-    return $false
+    return [bool]($Output -match '(?i)0x8a150052|0x8a150054|0x8a150057')
 }

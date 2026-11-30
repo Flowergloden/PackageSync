@@ -151,6 +151,39 @@ Describe 'Add-OSyncStateRecord' {
         @($sys.winget.Keys).Count | Should -Be 0
         (Test-Path -LiteralPath (Join-Path $sd 'state\system-state.json')) | Should -BeFalse
     }
+
+    It 'records the OPTIONAL actual scope for winget packages and omits the key when absent' {
+        $sd = Join-Path $TestDrive 'ar-scope'
+        Add-OSyncStateRecord -Category winget -Name 'esc.pkg' -Version '1.0.0' -Sha256 'AAAA' -Scope 'machine' -StateDir $sd | Out-Null
+        Add-OSyncStateRecord -Category winget -Name 'plain.pkg' -Version '2.0.0' -Sha256 'BBBB' -StateDir $sd | Out-Null
+
+        $st = Get-OSyncState -Category winget -StateDir $sd
+        $st.winget['esc.pkg'].scope | Should -Be 'machine'
+        # No scope key at all when the caller does not supply one.
+        $st.winget['plain.pkg'].Contains('scope') | Should -BeFalse
+        $st.winget['plain.pkg'].version | Should -Be '2.0.0'
+    }
+
+    It 'keeps parsing OLD records that lack the scope field (pre-migration compatibility)' {
+        $sd = Join-Path $TestDrive 'ar-legacy'
+        Add-OSyncStateRecord -Category winget -Name 'old.pkg' -Version '1.0.0' -Sha256 'CCCC' -StateDir $sd | Out-Null
+        # Simulate a record written by an older tool version: no scope key.
+        $sysFile = Join-Path $sd 'state\system-state.json'
+        $raw = [System.IO.File]::ReadAllText($sysFile)
+        $raw = $raw -replace '"old\.pkg":\{\s*"version":"1\.0\.0",\s*"sha256":"CCCC"\s*\}', '"old.pkg":{"version":"1.0.0","sha256":"CCCC"}'
+        [System.IO.File]::WriteAllText($sysFile, $raw, (New-Object System.Text.UTF8Encoding($true)))
+
+        $st = Get-OSyncState -Category winget -StateDir $sd
+        $st.winget['old.pkg'].version | Should -Be '1.0.0'
+        $st.winget['old.pkg'].sha256 | Should -Be 'CCCC'
+        $st.winget['old.pkg'].Contains('scope') | Should -BeFalse
+
+        # A new scoped record can coexist with the legacy one.
+        Add-OSyncStateRecord -Category winget -Name 'new.pkg' -Version '2.0.0' -Sha256 'DDDD' -Scope 'user' -StateDir $sd | Out-Null
+        $st2 = Get-OSyncState -Category winget -StateDir $sd
+        $st2.winget['new.pkg'].scope | Should -Be 'user'
+        $st2.winget['old.pkg'].Contains('scope') | Should -BeFalse
+    }
 }
 
 Describe 'corruption handling' {

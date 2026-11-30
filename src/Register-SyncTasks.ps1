@@ -22,18 +22,23 @@
     C:\PakageSync\src (Oracle r5-M3). Both tasks use the neutral working
     directory <stateDir>\work.
 
-    'PakageSync-Apply-Packages': SYSTEM (or -PackagesTaskPrincipal User),
-    AtStartup + every 4 h from 00:00, highest privilege,
-    -Category winget,pip,npm. The SYSTEM auto bootstrap self-heal path
-    also lives on this task.
+    'PakageSync-Apply-Packages': the registering ADMIN USER (default;
+    -PackagesTaskPrincipal SYSTEM opts into the SYSTEM service account
+    explicitly), AtStartup + every 4 h from 00:00, highest privilege,
+    -Category winget,pip,npm -NonInteractive (scheduled-task semantics:
+    never prompts, UAC-dependent paths refuse; scope migrations defer).
+    The SYSTEM auto bootstrap self-heal path also lives on this task.
     'PakageSync-Apply-Dotfiles': current user (or -DotfilesUser),
     AtLogon + every 4 h from 02:00, -Category dotfiles (USER-context
     apply - never creates work copies, only consumes the newest
     .verified generation).
 
-    -PackagesTaskPrincipal User fallback (documented; used when the SYSTEM
-    context proves unusable for winget): the principal is the ADMIN account
-    performing the registration, LogonType S4U, RunLevel Highest (Oracle m3).
+    -PackagesTaskPrincipal (SYSTEM|User, default User): the packages task
+    principal. User = the admin account performing the registration,
+    LogonType S4U, RunLevel Highest (Oracle m3) - winget user scope lands
+    in that user's profile and the task still runs whether or not the
+    admin is logged on. SYSTEM stays available as an EXPLICIT operator
+    choice only; it is never selected automatically.
 
     The 'every 4 h' repetition uses the pinned trigger shape
     (New-ScheduledTaskTrigger -Once -At <start> -RepetitionInterval 4h
@@ -66,7 +71,7 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('SYSTEM', 'User')]
-    [string]$PackagesTaskPrincipal = 'SYSTEM',
+    [string]$PackagesTaskPrincipal = 'User',
 
     # Explicit dotfiles-task user. Defaults to the account performing the
     # registration; when B's daily user is NOT an administrator this must be
@@ -178,7 +183,7 @@ function Register-OSyncTaskB {
 
         [Parameter(Mandatory = $false)]
         [ValidateSet('SYSTEM', 'User')]
-        [string]$PackagesTaskPrincipal = 'SYSTEM',
+        [string]$PackagesTaskPrincipal = 'User',
 
         [Parameter(Mandatory = $false)]
         [string]$DotfilesUser,
@@ -229,13 +234,13 @@ function Register-OSyncTaskB {
 
     $registered = @()
 
-    # --- PakageSync-Apply-Packages (SYSTEM or User fallback) ----------------
+    # --- PakageSync-Apply-Packages (admin User default; SYSTEM explicit) ----
     # The launcher's -ScriptArgs is ValueFromRemainingArguments: the args are
     # passed UNNAMED after -ScriptRel so they bind as separate tokens (naming
     # -ScriptArgs makes PowerShell merge the comma-list into one token).
     if ($registerPackages) {
         $packagesAction = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $workDir -Argument (
-            '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScriptRel "Invoke-OfflineApply.ps1" "-ConfigPath" "{1}" "-Category" "winget,pip,npm"' -f $launcher, $ConfigPath)
+            '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ScriptRel "Invoke-OfflineApply.ps1" "-ConfigPath" "{1}" "-Category" "winget,pip,npm" "-NonInteractive"' -f $launcher, $ConfigPath)
         $packagesTriggers = @(
             (New-ScheduledTaskTrigger -AtStartup),
             (New-OSyncFourHourlyTrigger -At $PackagesStartAt)
@@ -244,8 +249,10 @@ function Register-OSyncTaskB {
             $packagesPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         }
         else {
-            # Fallback (Oracle m3): the ADMIN account performing the registration,
-            # S4U (runs whether or not the admin is logged on), RunLevel Highest.
+            # DEFAULT (winget-user-first-scope-migration): the ADMIN account
+            # performing the registration, S4U (runs whether or not the admin
+            # is logged on), RunLevel Highest - winget user scope lands in
+            # that user's profile.
             $packagesPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
         }
         Register-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -Action $packagesAction -Trigger $packagesTriggers -Principal $packagesPrincipal -Settings $settings -Force | Out-Null

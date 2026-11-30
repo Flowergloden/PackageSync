@@ -20,7 +20,9 @@
        Invoke-OfflineApply -Category winget installing the fixture package
        7zip.7zip@26.06 (real fresh-install probe) -> install success asserted
        (install dir + winget list + state) -> second run idempotent (round
-       skip + lib-level satisfied re-run).
+       skip + lib-level satisfied re-run). NOTE (winget-user-first-scope-
+       migration): the PRODUCTION default is the admin User principal; the
+       SYSTEM run here is an EXPLICIT compatibility probe only.
     4. A second repository generation changes one YAML only. The delta work
        copy must hard-link unchanged payloads, fall back to repo for a missing
        baseline installer, report exact copy bytes, pass full verification and
@@ -30,9 +32,12 @@
        effective (`winget source update` FAILS under the rule - anti-vacuous,
        Oracle m-3), THEN the manifest install is re-run and asserted SUCCESS,
        then the rule is deleted.
-    6. If the SYSTEM path fails, the Register-SyncTasks -PackagesTaskPrincipal
-       User fallback is exercised instead and the conclusion is recorded in
-       evidence + README.
+    6. If the SYSTEM path fails, the admin-User principal (the PRODUCTION
+       DEFAULT per winget-user-first-scope-migration: Register-SyncTasks
+       -Role B without -PackagesTaskPrincipal) is exercised instead and the
+       conclusion is recorded in evidence + README. The registration check
+       covers BOTH the default User (S4U/Highest) and the explicit SYSTEM
+       (ServiceAccount/Highest) path.
 
   HYGIENE (plan MUST NOT):
     - NEVER touches D:\OfflineRepo (hard config guard).
@@ -42,8 +47,11 @@
       restored byte-identical AFTER (incl. the SYSTEM-hive S-1-5-18 path).
     - SYSTEM context only inside temporary tasks; all temp tasks/rules are
       deleted in a finally even on failure.
-    - The fixture package 7zip.7zip@26.06 is uninstalled only when this QA
-      installed it; any pre-existing 7-Zip version is left untouched.
+    - The fixture package 7zip.7zip@26.06 is NEVER uninstalled automatically
+      by this QA (winget-user-first-scope-migration: tests must not uninstall
+      real packages on their own). Manual cleanup when desired:
+      `winget uninstall --id 7zip.7zip -e --version 26.06`. Any pre-existing
+      7-Zip version is left untouched.
     - NON-8788 httpPort in the cloned configs (parallel todo-23 squats 8788);
       non-4873 verdaccioPort (todo-21 uses non-4873).
 
@@ -384,7 +392,7 @@ function Register-QaTask {
         # case-insensitively and the [ValidateSet] attribute on the parameter
         # then breaks the New-ScheduledTaskPrincipal assignment with a
         # ValidationMetadataException (observed in QA).
-        [Parameter(Mandatory = $false)][ValidateSet('SYSTEM', 'User')][string]$TaskPrincipal = 'SYSTEM'
+        [Parameter(Mandatory = $false)][ValidateSet('SYSTEM', 'User')][string]$TaskPrincipal = 'User'
     )
     try {
         if (-not (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) {
@@ -1104,12 +1112,12 @@ catch {
         # SYSTEM hangs at 'Starting package install...' - no msiexec is ever
         # spawned and no install log is written, while a DIRECT msiexec under
         # SYSTEM installs fine (the hang is in winget's installer execution,
-        # not the MSI). Per spec step 5 the User-principal fallback
-        # (Register-SyncTasks -PackagesTaskPrincipal User semantics: admin
-        # account, S4U, Highest) is exercised instead and the conclusion is
+        # not the MSI). The production default is the admin User principal
+        # (winget-user-first-scope-migration), so the User-principal run
+        # below is the PRIMARY path, not a fallback; the conclusion is
         # recorded in evidence + README.
-        Assert-E2EFinding 'SYSTEM apply run A: SYSTEM-context winget install hangs at the installer execution (verified by probe) - User-principal fallback exercised below' "(task result $runAResult)"
-        Append-ReadmeLimitation -Text 'SYSTEM 上下文 winget 安装失败（todo-20 QA 结论）：A 机上 SYSTEM 主体执行 `winget install --manifest` 在"Starting package install..."处挂起（未生成 msiexec、无安装日志；直接 msiexec 在 SYSTEM 下可正常安装，挂起点在 winget 的安装器执行环节）——SYSTEM 主体 apply 路径在本机不可用，降级路径 `Register-SyncTasks -Role B -PackagesTaskPrincipal User`（管理员账户 S4U/Highest）实测可用；真实 B 机若 SYSTEM 安装同样挂起，请使用 User 降级注册（README 3.3）。'
+        Assert-E2EFinding 'SYSTEM apply run A: SYSTEM-context winget install hangs at the installer execution (verified by probe) - admin-User principal (production default) exercised below' "(task result $runAResult)"
+        Append-ReadmeLimitation -Text 'SYSTEM 上下文 winget 安装失败（todo-20 QA 结论）：A 机上 SYSTEM 主体执行 `winget install --manifest` 在"Starting package install..."处挂起（未生成 msiexec、无安装日志；直接 msiexec 在 SYSTEM 下可正常安装，挂起点在 winget 的安装器执行环节）——SYSTEM 主体 apply 路径在本机不可用；自 winget-user-first-scope-migration 起，packages 任务默认主体为执行注册的管理员 User（S4U/Highest），SYSTEM 仅作显式运维选项（`Register-SyncTasks -Role B -PackagesTaskPrincipal SYSTEM`）。'
         # re-register the apply task with the USER principal (S4U admin - the
         # Register-SyncTasks -PackagesTaskPrincipal User fallback semantics)
         Unregister-QaTask -TaskName $script:ApplyTaskName
@@ -1132,30 +1140,54 @@ catch {
             $userOk = (($null -eq $userJson.fatal) -and ($userJson.entryExit -eq 0) -and (([int]$userJson.libOk + [int]$userJson.libSatisfied + [int]$userJson.libSkipped) -ge 1) -and ([int]$userJson.libFailed -eq 0))
         }
         Assert-E2EFatal $userOk 'User-principal fallback apply: install succeeds (S4U admin)' "(task result $runA2Result)"
-        # spec-literal: Register-SyncTasks -Role B -PackagesTaskPrincipal User
-        # registers the real task names; register + run + unregister with the
-        # QA config to confirm the fallback registration path end-to-end.
-        Write-Evidence "--- Register-SyncTasks -Role B -PackagesTaskPrincipal User (fallback registration, QA config) ---"
+        # spec-literal: Register-SyncTasks -Role B with NO -PackagesTaskPrincipal
+        # registers the packages task as the admin User (the PRODUCTION DEFAULT
+        # per winget-user-first-scope-migration); -PackagesTaskPrincipal SYSTEM
+        # is the explicit opt-in. Register + verify + unregister BOTH shapes
+        # with the QA config (controllable registration verification).
+        Write-Evidence "--- Register-SyncTasks -Role B DEFAULT principal (admin User, S4U/Highest - production default) ---"
         $regOut = Join-Path $runsDir 'register-user.out.log'
         $regErr = Join-Path $runsDir 'register-user.err.log'
         $codeReg = Invoke-ChildRun -Name register-user -File (Join-Path $repo 'src\Register-SyncTasks.ps1') `
-            -Args @('-Role', 'B', '-ConfigPath', ('"{0}"' -f $script:ConfigB), '-PackagesTaskPrincipal', 'User') `
+            -Args @('-Role', 'B', '-ConfigPath', ('"{0}"' -f $script:ConfigB)) `
             -OutLog $regOut -ErrLog $regErr
-        Write-Evidence "Register-SyncTasks -Role B -PackagesTaskPrincipal User exit: $codeReg"
+        Write-Evidence "Register-SyncTasks -Role B (default principal) exit: $codeReg"
         Write-RunLogTail -Path $regOut
         Write-RunLogTail -Path $regErr
-        Assert-E2EFatal ($codeReg -eq 0) 'Register-SyncTasks -Role B -PackagesTaskPrincipal User registers the fallback tasks' "(exit $codeReg)"
+        Assert-E2EFatal ($codeReg -eq 0) 'Register-SyncTasks -Role B (default) registers the packages tasks' "(exit $codeReg)"
         $pkgTask = Get-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -ErrorAction SilentlyContinue
-        Assert-E2EFatal ($null -ne $pkgTask) 'PakageSync-Apply-Packages registered (User principal)'
+        Assert-E2EFatal ($null -ne $pkgTask) 'PakageSync-Apply-Packages registered (default principal)'
         if ($null -ne $pkgTask) {
             Write-Evidence "PakageSync-Apply-Packages principal: $($pkgTask.Principal.UserId)/$($pkgTask.Principal.LogonType)/$($pkgTask.Principal.RunLevel)"
-            Assert-E2E ($pkgTask.Principal.LogonType -eq 'S4U') 'fallback packages task uses S4U logon'
+            Assert-E2E ($pkgTask.Principal.LogonType -eq 'S4U') 'default packages task uses S4U logon (admin User)'
+            Assert-E2E ($pkgTask.Principal.RunLevel -eq 'Highest') 'default packages task runs Highest'
         }
         $regRun = Run-QaTaskAndWait -TaskName 'PakageSync-Apply-Packages' -TimeoutMinutes 20
-        Assert-E2E ($regRun -eq 0) 'fallback packages task runs (LastTaskResult 0)' "(result $regRun)"
+        Assert-E2E ($regRun -eq 0) 'default packages task runs non-interactively (LastTaskResult 0)' "(result $regRun)"
+        # The default packages action MUST carry -NonInteractive (scheduled-task semantics).
+        $defaultAction = $pkgTask.Actions[0].Arguments
+        Assert-E2E ($defaultAction -match 'NonInteractive') 'default packages task action pins -NonInteractive' "($defaultAction)"
+
+        Write-Evidence "--- Register-SyncTasks -Role B -PackagesTaskPrincipal SYSTEM (explicit opt-in) ---"
+        $regSysOut = Join-Path $runsDir 'register-system.out.log'
+        $regSysErr = Join-Path $runsDir 'register-system.err.log'
+        $codeRegSys = Invoke-ChildRun -Name register-system -File (Join-Path $repo 'src\Register-SyncTasks.ps1') `
+            -Args @('-Role', 'B', '-ConfigPath', ('"{0}"' -f $script:ConfigB), '-PackagesTaskPrincipal', 'SYSTEM') `
+            -OutLog $regSysOut -ErrLog $regSysErr
+        Write-Evidence "Register-SyncTasks -Role B -PackagesTaskPrincipal SYSTEM exit: $codeRegSys"
+        Assert-E2EFatal ($codeRegSys -eq 0) 'explicit SYSTEM registration succeeds' "(exit $codeRegSys)"
+        $pkgTaskSys = Get-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -ErrorAction SilentlyContinue
+        Assert-E2EFatal ($null -ne $pkgTaskSys) 'PakageSync-Apply-Packages registered (SYSTEM)'
+        if ($null -ne $pkgTaskSys) {
+            Write-Evidence "SYSTEM packages task principal: $($pkgTaskSys.Principal.UserId)/$($pkgTaskSys.Principal.LogonType)/$($pkgTaskSys.Principal.RunLevel)"
+            Assert-E2E ($pkgTaskSys.Principal.UserId -eq 'SYSTEM') 'explicit SYSTEM packages task principal is SYSTEM'
+            Assert-E2E ($pkgTaskSys.Principal.LogonType -eq 'ServiceAccount') 'explicit SYSTEM packages task uses ServiceAccount logon'
+            Assert-E2E ($pkgTaskSys.Principal.RunLevel -eq 'Highest') 'explicit SYSTEM packages task runs Highest'
+        }
+
         Unregister-QaTask -TaskName 'PakageSync-Apply-Packages'
         Unregister-QaTask -TaskName 'PakageSync-Apply-Dotfiles'
-        Assert-E2EFatal ($null -eq (Get-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -ErrorAction SilentlyContinue)) 'fallback tasks unregistered'
+        Assert-E2EFatal ($null -eq (Get-ScheduledTask -TaskName 'PakageSync-Apply-Packages' -ErrorAction SilentlyContinue)) 'registration-verification tasks unregistered'
     }
 
     # install evidence: install dir + winget list + state
@@ -1244,21 +1276,11 @@ catch {
     Assert-E2E ($deltaState.lastApplied.winget -eq $deltaExportedAt) 'delta success advances lastApplied to the new generation'
     $script:ExportedAtUtc = $deltaExportedAt
 
-    # --- uninstall the fixture package only when this QA installed it ---
+    # --- fixture package retained (NEVER auto-uninstalled by this QA;
+    # winget-user-first-scope-migration) ---
     Write-Evidence ""
-    if ($script:SevenZipWasPresent) {
-        Write-Evidence "SKIP: preserve pre-existing 7zip 26.06 (not installed by this QA)"
-    }
-    else {
-        Write-Evidence "--- uninstall 7zip 26.06 (fixture cleanup) ---"
-        $un1 = Uninstall-7Zip2606
-        Assert-E2EFatal $un1 'uninstall 7zip 26.06 exit 0'
-        $sevenAfter = Get-7Zip2606Installed
-        Write-Evidence "7zip after uninstall: installDir=$($sevenAfter.DirOk)"
-        Write-Evidence "7zip winget list after uninstall: $($sevenAfter.ListOutput.Trim())"
-        Assert-E2E (-not $sevenAfter.DirOk) '7zip 26.06 gone after uninstall (19.00 baseline untouched)'
-        $script:SevenZipInstalledByQa = $false
-    }
+    Write-Evidence "fixture 7zip 26.06 LEFT INSTALLED (manual cleanup: winget uninstall --id 7zip.7zip -e --version 26.06)"
+    $script:SevenZipInstalledByQa = $false
 
     # =====================================================================
     # SPEC 4: OFFLINE SIMULATION (outbound BLOCK rule for winget.exe)
@@ -1315,18 +1337,8 @@ catch {
     Remove-WingetBlockRule
     Assert-E2EFatal ($null -eq (Get-NetFirewallRule -DisplayName $script:BlockRuleName -ErrorAction SilentlyContinue)) 'firewall BLOCK rule deleted'
 
-    # --- uninstall the offline fixture only when this QA installed it ---
-    if ($script:SevenZipWasPresent) {
-        Write-Evidence "SKIP: preserve pre-existing 7zip 26.06 after offline verification"
-    }
-    else {
-        Write-Evidence "--- uninstall 7zip 26.06 (post-offline cleanup) ---"
-        $un2 = Uninstall-7Zip2606
-        Assert-E2EFatal $un2 'uninstall 7zip 26.06 (post-offline) exit 0'
-        $sevenFinal = Get-7Zip2606Installed
-        Assert-E2E (-not $sevenFinal.DirOk) '7zip 26.06 gone after post-offline uninstall (19.00 baseline untouched)'
-        $script:SevenZipInstalledByQa = $false
-    }
+    # --- fixture package retained (NEVER auto-uninstalled by this QA) ---
+    Write-Evidence "fixture 7zip 26.06 LEFT INSTALLED after offline verification (manual cleanup only)"
 
     # =====================================================================
     # FULL PESTER REGRESSION (both shells)
@@ -1402,8 +1414,7 @@ finally {
         try { Stop-QaTaskProcesses } catch { }
         try { Remove-WingetBlockRule } catch { }
         if ($script:SevenZipInstalledByQa) {
-            Write-Evidence "cleanup: uninstalling 7zip 26.06 (installed by this QA)"
-            try { $u = Uninstall-7Zip2606; Write-Evidence "cleanup uninstall exit 0: $u" } catch { }
+            Write-Evidence "cleanup: fixture 7zip 26.06 left installed (NEVER auto-uninstalled by this QA; manual: winget uninstall --id 7zip.7zip -e --version 26.06)"
         }
         try { Restore-AdminSettings } catch { Write-Evidence "cleanup: admin_settings restore failed: $($_.Exception.Message)" }
         if (-not $KeepArtifacts) {

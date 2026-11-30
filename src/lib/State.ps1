@@ -39,8 +39,14 @@
         The fixed-width zero-padded 'yyyyMMddTHHmmssZ' format is validated and
         compared as an ordinal string, which IS chronological for this format
         (same rationale as the index.json exportedAtUtc, Oracle r7-2).
-    Add-OSyncStateRecord -Category -Name -Version -Sha256
-        Records {version, sha256} under <store>.<category>[<name>]. Does NOT
+    Add-OSyncStateRecord -Category -Name -Version -Sha256 [-Scope]
+        Records {version, sha256 [, scope]} under <store>.<category>[<name>].
+        -Scope is OPTIONAL and only meaningful for winget regular packages
+        (the actual installed scope, user|machine); when omitted the record
+        carries NO scope key at all, so OLD records (pre-scope) written by
+        earlier tool versions keep parsing unchanged (winget-user-first-
+        scope-migration). The scope is DIAGNOSTIC ONLY - every apply round
+        re-derives the installed scope via the live two-probe query. Does NOT
         touch lastApplied - only Set-OSyncLastApplied stamps a generation.
     Set-OSyncLastApplied -Category -ExportedAtUtc
         Stamps lastApplied.<category> after a successful apply run
@@ -448,6 +454,15 @@ function Add-OSyncStateRecord {
         [AllowEmptyString()]
         [string]$Sha256,
 
+        # OPTIONAL actual installed scope (winget regular packages only;
+        # user|machine). Absent/empty -> the record carries NO scope key, so
+        # old records written before this field keep parsing unchanged. The
+        # value is diagnostic only - live queries stay authoritative.
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Scope = $null,
+
         [Parameter(Mandatory = $true, ParameterSetName = 'StateDir')]
         [string]$StateDir,
 
@@ -475,10 +490,14 @@ function Add-OSyncStateRecord {
     if ($null -eq $state[$Category] -or $state[$Category] -isnot [System.Collections.IDictionary]) {
         $state[$Category] = [ordered]@{}
     }
-    $state[$Category][$Name] = [ordered]@{
+    $record = [ordered]@{
         version = $Version
         sha256  = $Sha256
     }
+    if (-not [string]::IsNullOrWhiteSpace($Scope)) {
+        $record['scope'] = $Scope
+    }
+    $state[$Category][$Name] = $record
 
     if ($PSCmdlet.ParameterSetName -eq 'Config') {
         Save-OSyncState -Category $Category -State $state -Config $Config | Out-Null

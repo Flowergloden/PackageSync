@@ -268,10 +268,10 @@ function Get-OSyncApplyCategoryPlan {
         $plan.baseExportedAtUtc = $last
         if ($Category -eq 'winget') {
             $baseDir = Join-Path (Join-Path ([string]$Config.stateDir) 'work') ([string]$last)
-            $missing = @(Get-OSyncWingetMissingStatePackages -WorkDir $baseDir -Config $Config)
-            if ($missing.Count -gt 0) {
+            $drift = @(Get-OSyncWingetStateDrift -WorkDir $baseDir -Config $Config)
+            if ($drift.Count -gt 0) {
                 $plan.baseDir = $baseDir
-                $plan.fallbackReason = 'recorded package(s) not installed: ' + ($missing -join ', ')
+                $plan.fallbackReason = 'winget drift detected (not installed / scope mismatch / ambiguous): ' + (($drift | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ', ')
                 return $plan
             }
         }
@@ -330,9 +330,9 @@ function Get-OSyncApplyCategoryPlan {
     }
     if ((Get-OSyncFileSha256 -Path $baselineFiles) -eq [string]$currentRecord.ExpectedSha256) {
         if ($Category -eq 'winget') {
-            $missing = @(Get-OSyncWingetMissingStatePackages -WorkDir $baseDir -Config $Config)
-            if ($missing.Count -gt 0) {
-                $plan.fallbackReason = 'recorded package(s) not installed despite content-equivalent baseline: ' + ($missing -join ', ')
+            $drift = @(Get-OSyncWingetStateDrift -WorkDir $baseDir -Config $Config)
+            if ($drift.Count -gt 0) {
+                $plan.fallbackReason = 'recorded package(s) show winget drift (not installed / scope mismatch / ambiguous) despite content-equivalent baseline: ' + (($drift | ForEach-Object { "$($_.Id)=$($_.Status)" }) -join ', ')
                 return $plan
             }
         }
@@ -749,7 +749,9 @@ function Invoke-OSyncApplyOneCategory {
         [Parameter(Mandatory = $true)][string]$WorkDir,
         [Parameter(Mandatory = $true)]$Config,
         [Parameter(Mandatory = $false)][string]$VerdaccioTaskName = 'PakageSync-Verdaccio',
-        [Parameter(Mandatory = $false)][bool]$WhatIf = $false
+        [Parameter(Mandatory = $false)][bool]$WhatIf = $false,
+        # Scheduled-task semantics propagated to the winget apply (design #8).
+        [Parameter(Mandatory = $false)][bool]$NonInteractive = $false
     )
     if ($WhatIf) {
         # WhatIf never runs the apply functions - the orchestrator reports
@@ -758,7 +760,7 @@ function Invoke-OSyncApplyOneCategory {
     }
     $report = $null
     switch ($Category) {
-        'winget' { $report = Invoke-OSyncWingetApply -WorkDir $WorkDir -Config $Config }
+        'winget' { $report = Invoke-OSyncWingetApply -WorkDir $WorkDir -Config $Config -NonInteractive:$NonInteractive }
         'pip'    { $report = Invoke-OSyncPipApply -WorkDir $WorkDir -Config $Config }
         'npm'    { $report = Invoke-OSyncNpmApply -WorkDir $WorkDir -Config $Config -VerdaccioTaskName $VerdaccioTaskName }
         'dotfiles' { $report = Invoke-OSyncDotfilesApply -WorkDir $WorkDir -Config $Config }
@@ -766,6 +768,20 @@ function Invoke-OSyncApplyOneCategory {
     if ($null -ne $report -and $report.PSObject.Properties.Name -contains 'status') {
         if ($report.status -eq 'ok') {
             return [pscustomobject]@{ Status = 'ok'; Message = "$Category apply reported ok."; LastApplied = $null }
+        }
+        if ($report.status -eq 'deferred') {
+            # Winget scope migrations awaiting manual confirmation: the
+            # category is NOT failed, but lastApplied MUST NOT advance
+            # (winget-user-first-scope-migration design #7).
+            $open = @()
+            if ($report.PSObject.Properties.Name -contains 'migrations') {
+                $open = @($report.migrations | Where-Object { $_.ScopeMigration -notin @('completed', 'failed') })
+            }
+            $message = "$Category apply deferred - attention required (lastApplied untouched)."
+            if ($open.Count -gt 0) {
+                $message = "$Category apply deferred: " + (($open | ForEach-Object { "{0}:{1}" -f $_.Id, $_.ScopeMigration }) -join ', ')
+            }
+            return [pscustomobject]@{ Status = 'deferred'; Message = $message; LastApplied = $null }
         }
         if ($report.status -eq 'skipped') {
             # dotfiles 'skipped' = source hash unchanged = content already
@@ -813,8 +829,8 @@ function Get-OApplyAlreadyAppliedGeneration {
         }
         if ($Mode -eq 'packages' -and $categories -contains 'winget') {
             $baseline = Join-Path (Join-Path ([string]$Config.stateDir) 'work') $exportedAtUtc
-            $missing = @(Get-OSyncWingetMissingStatePackages -WorkDir $baseline -Config $Config)
-            if ($missing.Count -gt 0) { return $null }
+            $drift = @(Get-OSyncWingetStateDrift -WorkDir $baseline -Config $Config)
+            if ($drift.Count -gt 0) { return $null }
         }
         return $exportedAtUtc
     }
@@ -857,6 +873,9 @@ function Invoke-OSyncApply {
         [Parameter(Mandatory = $true)]$Config,
         [Parameter(Mandatory = $false)][string[]]$Category = @(),
         [switch]$WhatIf,
+        # Scheduled-task semantics (design #8): never prompt, never run a
+        # UAC-dependent path; winget scope migrations defer.
+        [switch]$NonInteractive,
         # Suppresses ONLY the runtime-drift-triggered bootstrap self-heal in
         # the packages round (see Invoke-OSyncApplyPackagesRound). A machine
         # that never bootstrapped is unaffected and still bootstraps - it has
@@ -982,7 +1001,7 @@ function Invoke-OSyncApply {
     if ($mode -eq 'dotfiles') {
         return (Invoke-OSyncApplyDotfilesRound -Config $Config -Result $result -Integrity $integrity -ExportedAtUtc $exportedAtUtc -RepoRoot $repoRoot -WhatIf:$WhatIf)
     }
-    return (Invoke-OSyncApplyPackagesRound -Config $Config -Result $result -Integrity $integrity -ExportedAtUtc $exportedAtUtc -RepoRoot $repoRoot -Category $Category -WhatIf:$WhatIf -SkipRuntime:$SkipRuntime `
+    return (Invoke-OSyncApplyPackagesRound -Config $Config -Result $result -Integrity $integrity -ExportedAtUtc $exportedAtUtc -RepoRoot $repoRoot -Category $Category -WhatIf:$WhatIf -NonInteractive:$NonInteractive -SkipRuntime:$SkipRuntime `
         -VerdaccioTaskName $VerdaccioTaskName -WingetSettingsTaskName $WingetSettingsTaskName -LandingRoot $LandingRoot)
 }
 
@@ -996,6 +1015,8 @@ function Invoke-OSyncApplyPackagesRound {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [Parameter(Mandatory = $false)][string[]]$Category = @(),
         [switch]$WhatIf,
+        # Scheduled-task semantics: never prompt; UAC-dependent paths refuse.
+        [switch]$NonInteractive,
         # Suppresses ONLY the drift-triggered bootstrap self-heal (the
         # never-bootstrapped trigger below is unconditional).
         [switch]$SkipRuntime,
@@ -1095,8 +1116,16 @@ function Invoke-OSyncApplyPackagesRound {
     foreach ($cat in $plans.Keys) { $result.copyPlans[$cat] = Get-OApplyPlanReport -Plan $plans[$cat] }
 
     # WhatIf report (Metis m3): zero changes - no bootstrap, no generation,
-    # no apply, no refresh, no cleanup.
+    # no apply, no refresh, no cleanup. winget additionally carries the
+    # READ-ONLY live scope plan (would-install / would-migrate / attention).
     if ($WhatIf) {
+        $wingetScopePlan = $null
+        if ($enabled -contains 'winget') {
+            $wingetScopePlan = Get-OSyncWingetWhatIfScopePlan -RepoRoot $RepoRoot -Config $Config
+        }
+        if ($enabled -contains 'winget') {
+            $wingetScopePlan = Get-OSyncWingetWhatIfScopePlan -RepoRoot $RepoRoot -Config $Config
+        }
         foreach ($cat in $script:OApplyCategories) {
             $requested = ($Category.Count -eq 0) -or ($Category -contains $cat)
             if (-not $requested -or $enabled -notcontains $cat) {
@@ -1108,11 +1137,26 @@ function Invoke-OSyncApplyPackagesRound {
                 $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'not-applied' -Message 'dotfiles is applied by the user-context task only (SYSTEM context would hit the wrong profile).'
                 continue
             }
+            $message = $null
             if ($pending -contains $cat) {
-                $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'would-apply' -Message "WhatIf: would apply '$cat' from a new verified work copy for generation $ExportedAtUtc."
+                $message = "WhatIf: would apply '$cat' from a new verified work copy for generation $ExportedAtUtc."
             }
             else {
-                $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'up-to-date' -Message "WhatIf: '$cat' is already at generation $ExportedAtUtc."
+                $message = "WhatIf: '$cat' is already at generation $ExportedAtUtc."
+            }
+            if ($cat -eq 'winget') {
+                if ($null -eq $wingetScopePlan) {
+                    $message += ' Scope plan unavailable (winget.exe not resolvable).'
+                }
+                elseif (@($wingetScopePlan).Count -gt 0) {
+                    $message += ' Scope plan: ' + (($wingetScopePlan | ForEach-Object { "{0} [{1}] -> {2}" -f $_.Id, $_.Status, $_.Action }) -join '; ') + '.'
+                }
+            }
+            if ($pending -contains $cat) {
+                $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'would-apply' -Message $message
+            }
+            else {
+                $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'up-to-date' -Message $message
             }
         }
         $result.outcome = 'ok'
@@ -1205,10 +1249,13 @@ function Invoke-OSyncApplyPackagesRound {
     }
 
     # [4] Per-category apply - one category's failure never blocks the others
-    # (Metis m1); success stamps lastApplied, failure leaves it for retry.
+    # (Metis m1); success stamps lastApplied, failure/deferred leaves it for
+    # retry. A DEFERRED winget round (scope migrations awaiting manual
+    # confirmation) must NOT present the round as fully successful.
     $requested = if ($Category.Count -eq 0) { @($enabled) } else {
         @($Category | Where-Object { $enabled -contains $_ })
     }
+    $deferredCategories = @()
     foreach ($cat in $script:OApplyCategories) {
         if ($requested -notcontains $cat) {
             $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'not-requested'
@@ -1232,7 +1279,7 @@ function Invoke-OSyncApplyPackagesRound {
         Write-OSyncLog -Category 'apply' -Level Info -Message "applying category '$cat' from '$gen'." -Data @{ category = $cat; generation = $gen } -Config $Config | Out-Null
         $applyResult = $null
         try {
-            $applyResult = Invoke-OSyncApplyOneCategory -Category $cat -WorkDir $gen -Config $Config -VerdaccioTaskName $VerdaccioTaskName
+            $applyResult = Invoke-OSyncApplyOneCategory -Category $cat -WorkDir $gen -Config $Config -VerdaccioTaskName $VerdaccioTaskName -NonInteractive:$NonInteractive
         }
         catch {
             $applyResult = [pscustomobject]@{ Status = 'failed'; Message = $_.Exception.Message; LastApplied = $null }
@@ -1247,6 +1294,13 @@ function Invoke-OSyncApplyPackagesRound {
                 $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'failed' -Message "apply succeeded but lastApplied stamp failed: $($_.Exception.Message)" -LastApplied $null
                 Write-OSyncLog -Category 'apply' -Level Error -Message "category '$cat' lastApplied stamp FAILED: $($_.Exception.Message)" -Config $Config | Out-Null
             }
+        }
+        elseif ($applyResult.Status -eq 'deferred') {
+            # Deferred: keep the detailed category report, DO NOT stamp
+            # lastApplied, continue with the other categories.
+            $deferredCategories += $cat
+            $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'deferred' -Message $applyResult.Message -LastApplied $null
+            Write-OSyncLog -Category 'apply' -Level Warning -Message "category '$cat' DEFERRED (lastApplied untouched, manual confirmation required): $($applyResult.Message)" -Config $Config | Out-Null
         }
         else {
             $result.categories[$cat] = New-OApplyCategoryResult -Category $cat -Status 'failed' -Message $applyResult.Message -LastApplied $null
@@ -1273,6 +1327,14 @@ function Invoke-OSyncApplyPackagesRound {
         Write-OSyncLog -Category 'apply' -Level Warning -Message $result.refreshSkippedReason -Config $Config | Out-Null
     }
     $result.cleaned = (Invoke-OSyncApplyWorkCleanup -StateDir $stateDir -Keep 2)
+
+    if ($deferredCategories.Count -gt 0) {
+        # Deferred is NOT full success and NOT a hard failure: the entry maps
+        # it to a non-zero result with attention wording (design #7).
+        $result.outcome = 'deferred'
+        Write-OSyncLog -Category 'apply' -Level Warning -Message ("packages round completed with DEFERRED category(s) '{0}' (outcome=deferred; lastApplied untouched for those)." -f ($deferredCategories -join ',')) -Data @{ deferred = @($deferredCategories) } -Config $Config | Out-Null
+        return $result
+    }
 
     $result.outcome = 'ok'
     Write-OSyncLog -Category 'apply' -Level Info -Message ("packages round completed (outcome=ok, generation={0}, refreshed={1})." -f $gen, $result.refreshed) -Data @{ generation = $gen; refreshed = $result.refreshed } -Config $Config | Out-Null

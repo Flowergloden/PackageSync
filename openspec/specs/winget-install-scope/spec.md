@@ -2,8 +2,7 @@
 
 ## Purpose
 
-PakageSync 在 B 端安装 winget 包时需要按包类型选择正确的安装 scope，并在 machine scope 因权限
-被拒时对 portable 包自动降级到 user scope，使离线部署不会因机器级写入受限而整体失败。
+PakageSync 需要明确 winget 包的首选安装 scope、失败后的跨 scope 重试、提升边界以及已装包 scope 适配，确保离线部署使用预期用户或机器环境。
 
 ## Requirements
 

@@ -328,9 +328,9 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
             'for %%A in (%*) do set DIR=%%~A',
             'echo %*| findstr /C:"Foo.Bar999" >nul',
             'if not errorlevel 1 exit /b 1',
-            'echo %*| findstr /C:"synthetic.UserScope" >nul',
+            'echo %*| findstr /C:"synthetic.MachineScope" >nul',
             'if errorlevel 1 goto normal_download',
-            'echo %*| findstr /C:"--scope machine" >nul',
+            'echo %*| findstr /C:"--scope user" >nul',
             'if errorlevel 1 goto normal_download',
             'echo No applicable installer found',
             'exit /b 1',
@@ -392,10 +392,10 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         Test-Path -LiteralPath (Join-Path $staging 'winget\export-report.json') | Should -BeFalse
     }
 
-    It 'retries a machine-scope no-applicable-installer failure as user scope' {
-        $staging = Join-Path $TestDrive 'staging-user-scope'
+    It 'downloads user-first; a user-scope no-applicable-installer failure retries once as machine and reports Scope/ScopeAttempts' {
+        $staging = Join-Path $TestDrive 'staging-machine-scope'
         $list = @(
-            [pscustomobject]@{ Id = 'synthetic.UserScope'; Version = '1.0.0'; Line = 1 }
+            [pscustomobject]@{ Id = 'synthetic.MachineScope'; Version = '1.0.0'; Line = 1 }
         )
 
         $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
@@ -403,13 +403,36 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
 
         $report.failed.Count | Should -Be 0
         $report.ok.Count | Should -Be 1
-        $report.ok[0].Id | Should -Be 'synthetic.UserScope'
-        Test-Path -LiteralPath (Join-Path $staging 'winget\synthetic.UserScope\Sample App_1.0.0_Machine_X64_exe_en-US.yaml') | Should -BeTrue
+        $report.ok[0].Id | Should -Be 'synthetic.MachineScope'
+        $report.ok[0].Scope | Should -Be 'machine'
+        @($report.ok[0].ScopeAttempts) | Should -Be @('user', 'machine')
+        Test-Path -LiteralPath (Join-Path $staging 'winget\synthetic.MachineScope\Sample App_1.0.0_Machine_X64_exe_en-US.yaml') | Should -BeTrue
 
         $invocations = @(Get-Content -LiteralPath $script:fakeLog)
-        @($invocations | Where-Object { $_ -match 'synthetic\.UserScope' -and $_ -match '--scope machine' }).Count | Should -BeGreaterOrEqual 1
-        @($invocations | Where-Object { $_ -match 'synthetic\.UserScope' -and $_ -match '--scope user' }).Count | Should -BeGreaterOrEqual 1
-        @($invocations | Where-Object { $_ -match 'synthetic\.UserScope' -and $_ -match '--source winget' }).Count | Should -BeGreaterOrEqual 2
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope user' }).Count | Should -BeGreaterOrEqual 1
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope machine' }).Count | Should -BeGreaterOrEqual 1
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--source winget' }).Count | Should -BeGreaterOrEqual 2
+    }
+
+    It 'never retries machine when the first user attempt succeeds' {
+        $staging = Join-Path $TestDrive 'staging-user-first'
+        # The fake winget arg log is shared across this Describe - reset it so
+        # invocation counts reflect ONLY this test.
+        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
+        $list = @(
+            [pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 }
+        )
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
+            -Config $script:testConfig -WingetExePath $script:fakeWinget
+
+        $report.failed.Count | Should -Be 0
+        $report.ok[0].Scope | Should -Be 'user'
+        @($report.ok[0].ScopeAttempts) | Should -Be @('user')
+
+        $invocations = @(Get-Content -LiteralPath $script:fakeLog)
+        @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope user' }).Count | Should -Be 1
+        @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope machine' }).Count | Should -Be 0
     }
     It 'classifies the winget service-unavailable exit code in failure reports' {
         Get-OSyncWingetDownloadFailureReason -ExitCode -1978335123 |
@@ -477,22 +500,54 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         }
 
         $script:NewReuseConfig = {
-            param([string]$RepoRoot, [int]$Port = 8788)
-            return [pscustomobject]@{
+            param([string]$RepoRoot, [int]$Port = 8788, [string]$StagingRoot = $null)
+            $cfg = [pscustomobject]@{
                 role     = 'A'
                 repoRoot = $RepoRoot
                 stateDir = 'C:\ProgramData\PakageSync'
                 httpBind = '127.0.0.1'
                 httpPort = $Port
-                winget   = [pscustomobject]@{ scope = 'machine'; architecture = 'x64' }
+                winget   = [pscustomobject]@{ architecture = 'x64' }
             }
+            if (-not [string]::IsNullOrWhiteSpace($StagingRoot)) {
+                $cfg | Add-Member -NotePropertyName stagingRoot -NotePropertyValue $StagingRoot
+            }
+            return $cfg
+        }
+
+        # Builds a complete LOCAL previous generation: rewritten payload,
+        # files.json, orchestrator root report AND the per-category report
+        # (reports\winget-export-report.json) whose ok entries prove the
+        # user-first scope policy (Scope + ScopeAttempts beginning with user).
+        $script:NewPrevLocalExport = {
+            param([string]$GenDir)
+            & $script:NewPrevRepo $GenDir
+            [System.IO.File]::WriteAllText((Join-Path $GenDir 'export-report.json'),
+                (@{ success = $true; stagingDir = $GenDir } | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($true)))
+            $reportsDir = Join-Path $GenDir 'reports'
+            New-Item -ItemType Directory -Path $reportsDir -Force | Out-Null
+            $wingetReport = @{
+                category = 'winget'
+                ok       = @(@{
+                    Id            = 'synthetic.SampleApp'
+                    Version       = '1.0.0'
+                    Scope         = 'user'
+                    ScopeAttempts = @('user')
+                })
+                reused   = @()
+                failed   = @()
+            }
+            [System.IO.File]::WriteAllText((Join-Path $reportsDir 'winget-export-report.json'),
+                ($wingetReport | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($true)))
         }
     }
 
-    It 'reuses the previous payload when the pinned version is unchanged (works even with a dead winget)' {
+    It 'reuses the previous payload when the pinned version is unchanged AND the local report proves user-first (works even with a dead winget)' {
         $repo = Join-Path $TestDrive 'repo-reuse'
         & $script:NewPrevRepo $repo
-        $cfg = & $script:NewReuseConfig $repo
+        $localRoot = Join-Path $TestDrive 'reuse-local-generations'
+        & $script:NewPrevLocalExport (Join-Path $localRoot '20261101T000000Z')
+        $cfg = & $script:NewReuseConfig $repo 8788 $localRoot
         $staging = Join-Path $TestDrive 'staging-reuse'
         $list = @([pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 })
 
@@ -502,6 +557,8 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $report.ok.Count | Should -Be 1
         $report.reused.Count | Should -Be 1
         $report.reused[0].Id | Should -Be 'synthetic.SampleApp'
+        $report.reused[0].Scope | Should -Be 'user'
+        @($report.reused[0].ScopeAttempts) | Should -Be @('user')
         $report.failed.Count | Should -Be 0
 
         # Payload staged verbatim (top-level YAML + Dependencies installer).
@@ -513,6 +570,61 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         # Reused IDs still land in packages.txt.
         $packagesTxt = [System.IO.File]::ReadAllText((Join-Path $staging 'winget\packages.txt'), [System.Text.Encoding]::UTF8)
         $packagesTxt.Trim() | Should -Be 'synthetic.SampleApp@1.0.0'
+    }
+
+    It 're-downloads (never reuses) when the local previous report is old and lacks scope fields' {
+        $repo = Join-Path $TestDrive 'repo-oldreport'
+        & $script:NewPrevRepo $repo
+        $localRoot = Join-Path $TestDrive 'oldreport-generations'
+        $localGen = Join-Path $localRoot '20261101T000000Z'
+        & $script:NewPrevRepo $localGen
+        [System.IO.File]::WriteAllText((Join-Path $localGen 'export-report.json'),
+            (@{ success = $true; stagingDir = $localGen } | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($true)))
+        $reportsDir = Join-Path $localGen 'reports'
+        New-Item -ItemType Directory -Path $reportsDir -Force | Out-Null
+        # OLD report shape: ok entries without Scope/ScopeAttempts.
+        [System.IO.File]::WriteAllText((Join-Path $reportsDir 'winget-export-report.json'),
+            (@{ category = 'winget'; ok = @(@{ Id = 'synthetic.SampleApp'; Version = '1.0.0' }); reused = @(); failed = @() } | ConvertTo-Json -Depth 5),
+            (New-Object System.Text.UTF8Encoding($true)))
+        $cfg = & $script:NewReuseConfig $repo 8788 $localRoot
+        $staging = Join-Path $TestDrive 'staging-oldreport'
+        $list = @([pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 })
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
+            -Config $cfg -WingetExePath $script:fakeOk
+
+        $report.reused.Count | Should -Be 0
+        $report.ok.Count | Should -Be 1
+        $report.ok[0].Scope | Should -Be 'user'
+    }
+
+    It 're-downloads (never reuses) when the local previous report proves a machine-first attempt' {
+        $repo = Join-Path $TestDrive 'repo-machinereport'
+        & $script:NewPrevRepo $repo
+        $localRoot = Join-Path $TestDrive 'machinereport-generations'
+        $localGen = Join-Path $localRoot '20261101T000000Z'
+        & $script:NewPrevRepo $localGen
+        [System.IO.File]::WriteAllText((Join-Path $localGen 'export-report.json'),
+            (@{ success = $true; stagingDir = $localGen } | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($true)))
+        $reportsDir = Join-Path $localGen 'reports'
+        New-Item -ItemType Directory -Path $reportsDir -Force | Out-Null
+        $wingetReport = @{
+            category = 'winget'
+            ok       = @(@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Scope = 'machine'; ScopeAttempts = @('machine') })
+            reused   = @()
+            failed   = @()
+        }
+        [System.IO.File]::WriteAllText((Join-Path $reportsDir 'winget-export-report.json'),
+            ($wingetReport | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($true)))
+        $cfg = & $script:NewReuseConfig $repo 8788 $localRoot
+        $staging = Join-Path $TestDrive 'staging-machinereport'
+        $list = @([pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 })
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
+            -Config $cfg -WingetExePath $script:fakeOk
+
+        $report.reused.Count | Should -Be 0
+        $report.ok.Count | Should -Be 1
     }
 
     It 'falls back to download when the pinned version changed' {
@@ -601,37 +713,37 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
     It 'reuses from the latest successful local export without reading repoRoot' {
         $repo = Join-Path $TestDrive 'repo-local-only'
         $localRoot = Join-Path $TestDrive 'local-generations'
-        $localGen = Join-Path $localRoot '20261101T000000Z'
-        & $script:NewPrevRepo $localGen
-        [System.IO.File]::WriteAllText((Join-Path $localGen 'export-report.json'),
-            (@{ success = $true; stagingDir = $localGen } | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($true)))
-        $cfg = & $script:NewReuseConfig $repo
-        $cfg | Add-Member -NotePropertyName stagingRoot -NotePropertyValue $localRoot
+        & $script:NewPrevLocalExport (Join-Path $localRoot '20261101T000000Z')
+        $cfg = & $script:NewReuseConfig $repo 8788 $localRoot
         $list = @([pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 })
 
         $report = Export-OSyncWinget -ParsedList $list -StagingDir (Join-Path $TestDrive 'staging-local') `
             -Config $cfg -WingetExePath $script:fakeFailAll
 
         $report.reused.Count | Should -Be 1
+        $report.reused[0].Scope | Should -Be 'user'
         $report.failed.Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $repo 'winget') | Should -BeFalse
     }
 
-    It 'falls back to repoRoot when the latest local export report is damaged' {
+    It 're-downloads when the local previous report is damaged (no provenance, even with a repoRoot payload)' {
         $repo = Join-Path $TestDrive 'repo-damaged-local'
         & $script:NewPrevRepo $repo
         $localRoot = Join-Path $TestDrive 'damaged-local-generations'
         $localGen = Join-Path $localRoot '20261101T000000Z'
         New-Item -ItemType Directory -Path $localGen -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $localGen 'export-report.json'), '{broken')
-        $cfg = & $script:NewReuseConfig $repo
-        $cfg | Add-Member -NotePropertyName stagingRoot -NotePropertyValue $localRoot
+        $cfg = & $script:NewReuseConfig $repo 8788 $localRoot
         $list = @([pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 })
 
         $report = Export-OSyncWinget -ParsedList $list -StagingDir (Join-Path $TestDrive 'staging-damaged-local') `
-            -Config $cfg -WingetExePath $script:fakeFailAll
+            -Config $cfg -WingetExePath $script:fakeOk
 
-        $report.reused.Count | Should -Be 1
+        # The provenance gate refuses the unprovable candidate (the damaged
+        # report proves nothing); a real user-first download replaces reuse.
+        $report.reused.Count | Should -Be 0
+        $report.ok.Count | Should -Be 1
+        $report.ok[0].Scope | Should -Be 'user'
         $report.failed.Count | Should -Be 0
     }
 }
