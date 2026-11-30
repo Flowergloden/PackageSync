@@ -450,6 +450,9 @@ function Resolve-OSyncWingetMigrationDecision {
 
 .DESCRIPTION
     Gate semantics:
+      - traditional ARP packages uninstall by their exact scoped product code
+        so offline source resolution is not involved; packages without an ARP
+        product code retain the exact-ID uninstall path;
       - uninstall runs through the elevation executor (a MACHINE uninstall
         needs elevation; a USER uninstall passes -NoElevationRequired);
       - after a successful uninstall exit code the old scope MUST read
@@ -486,13 +489,24 @@ function Invoke-OSyncWingetScopeMigration {
         [switch]$NonInteractive
     )
 
-    $uninstallArgs = @(
-        'uninstall', '--id', $Entry.Id, '--exact', '--scope', $OldScope,
-        '--accept-source-agreements', '--disable-interactivity'
-    )
+    $productCode = Get-OSyncWingetInstalledProductCode -PackageId $Entry.Id -Scope $OldScope
+    if (-not [string]::IsNullOrWhiteSpace($productCode)) {
+        $uninstallArgs = @(
+            'uninstall', '--product-code', $productCode, '--scope', $OldScope,
+            '--accept-source-agreements', '--disable-interactivity'
+        )
+        $uninstallTarget = "product-code $productCode"
+    }
+    else {
+        $uninstallArgs = @(
+            'uninstall', '--id', $Entry.Id, '--exact', '--scope', $OldScope,
+            '--accept-source-agreements', '--disable-interactivity'
+        )
+        $uninstallTarget = "id $($Entry.Id)"
+    }
     Write-OSyncLog -Category 'winget' -Level 'Info' `
-        -Message ("Migrating {0}: uninstalling scope '{1}'" -f $Entry.Id, $OldScope) `
-        -Data @{ Id = $Entry.Id; OldScope = $OldScope; TargetScope = $TargetScope } -Config $Config | Out-Null
+        -Message ("Migrating {0}: uninstalling scope '{1}' ({2})" -f $Entry.Id, $OldScope, $uninstallTarget) `
+        -Data @{ Id = $Entry.Id; OldScope = $OldScope; TargetScope = $TargetScope; UninstallTarget = $uninstallTarget } -Config $Config | Out-Null
 
     if ($OldScope -eq 'machine') {
         $uninstall = Invoke-OSyncWingetElevated -WingetExe $WingetExe -Arguments $uninstallArgs
@@ -955,8 +969,8 @@ function Invoke-OSyncWingetInstallAttempt {
 .DESCRIPTION
     Scans the machine (64/32-bit views) and current-user Uninstall hives for
     subkeys carrying a WinGetPackageIdentifier value and returns one row per
-    entry as { Key, WinGetPackageIdentifier }. Reading the registry normally
-    needs no elevation, so this is safe to call on the failure path.
+    entry as { Key, WinGetPackageIdentifier, Scope }. Reading the registry
+    normally needs no elevation, so this is safe to call on the failure path.
 #>
 function Get-OSyncWingetUninstallEntries {
     [CmdletBinding()]
@@ -964,15 +978,15 @@ function Get-OSyncWingetUninstallEntries {
     param()
 
     $roots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'machine' },
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'machine' },
+        [pscustomobject]@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'user' }
     )
 
     $entries = @()
     foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root)) { continue }
-        $keys = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)
+        if (-not (Test-Path -LiteralPath $root.Path)) { continue }
+        $keys = @(Get-ChildItem -LiteralPath $root.Path -ErrorAction SilentlyContinue)
         foreach ($key in $keys) {
             $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
             if ($null -eq $props) { continue }
@@ -981,6 +995,7 @@ function Get-OSyncWingetUninstallEntries {
             $entries += [pscustomobject]@{
                 Key                     = $key.PSChildName
                 WinGetPackageIdentifier = [string]$idProp.Value
+                Scope                   = $root.Scope
             }
         }
     }
@@ -994,9 +1009,10 @@ function Get-OSyncWingetUninstallEntries {
 .DESCRIPTION
     Matches WinGetPackageIdentifier equal to -PackageId (case-insensitive) and
     returns that subkey's name, or $null when the package has no ARP entry.
+    When -Scope is supplied, only the matching user/machine view is eligible.
     -UninstallEntries is a test seam: pass a synthetic registry snapshot
-    (rows of { Key, WinGetPackageIdentifier }) to exercise the matching logic
-    without touching the real registry.
+    (rows of { Key, WinGetPackageIdentifier, Scope }) to exercise the matching
+    logic without touching the real registry.
 #>
 function Get-OSyncWingetInstalledProductCode {
     [CmdletBinding()]
@@ -1004,6 +1020,10 @@ function Get-OSyncWingetInstalledProductCode {
     param(
         [Parameter(Mandatory = $true)]
         [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateSet('user', 'machine')]
+        [string]$Scope,
 
         [Parameter(Mandatory = $false)]
         [object[]]$UninstallEntries
@@ -1018,6 +1038,7 @@ function Get-OSyncWingetInstalledProductCode {
 
     foreach ($entry in $entries) {
         if ($null -eq $entry) { continue }
+        if ($PSBoundParameters.ContainsKey('Scope') -and -not [string]::Equals([string]$entry.Scope, $Scope, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         if ([string]::Equals([string]$entry.WinGetPackageIdentifier, $PackageId, [System.StringComparison]::OrdinalIgnoreCase)) {
             return [string]$entry.Key
         }

@@ -138,6 +138,11 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 - **WHEN** 用户在提示中明确确认 machine→user 或 user→machine 迁移
 - **THEN** 系统按旧 scope 精确卸载，成功后再安装并验证目标 scope
 
+#### Scenario: 无网时按本地产品码卸载传统 ARP 包
+- **WHEN** 用户已确认迁移且旧 scope 的唯一 ARP 记录带有匹配包 ID 的产品码
+- **THEN** 系统使用该 scope 的产品码执行 `winget uninstall --product-code`，不得依赖 `--id` 的在线软件源解析
+- **AND** 没有产品码时才保留精确 `--id` 卸载路径
+
 #### Scenario: 用户拒绝迁移
 
 - **WHEN** 用户直接回车或回答拒绝

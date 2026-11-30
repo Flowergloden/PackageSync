@@ -47,3 +47,4 @@
 - [x] 7.2 用 fake winget 经真实 `sudo --inline` 做集成探测，验证内联输出、工作目录和非零退出码回传；只执行合成命令，不安装或卸载真实包，并将结果记录到测试输出。
 - [x] 7.3 运行 openspec strict 校验与最终 git diff/status 审查，确认所有规格场景均有对应实现测试、仅预期文件变化且无测试临时产物。
 - [x] 7.4 修复无网时普通 `winget list` 隐式打开配置源失败导致的全部 unknown：源失败后读取 winget 精确 ARP 身份与 MSIX/AppX family 安装记录恢复 scope 分类，两条路径均失败仍禁止破坏性操作；覆盖离线恢复、多实例与 fail-closed 回归并运行 winget/编排测试。
+- [x] 7.5 修复无网时确认迁移的 `winget uninstall --id` 软件源解析失败：传统 ARP 包按旧 scope 读取精确产品码并优先使用 `winget uninstall --product-code`，无产品码时保留精确 ID 路径；覆盖 scope 隔离、离线卸载参数与原迁移事务回归。

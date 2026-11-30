@@ -73,7 +73,7 @@ A 端 `winget download --scope machine` 不需要管理员令牌，直接走下�
 
 交互确认逐包进行，空输入和除明确肯定外的输入均视为拒绝。提示包含 ID、旧/新 scope 和“不备份或迁移配置”的警告。
 
-确认后仅对单实例旧 scope 执行 `winget uninstall --id <Id> --exact --scope <old> --disable-interactivity`。machine 卸载复用提升执行器。退出码成功后再次 list；旧 scope 仍存在或结果未知即停止，不安装新 scope。
+确认后仅对单实例旧 scope 精确卸载。传统 ARP 包先读取该 scope 的精确产品码，执行 `winget uninstall --product-code <code> --scope <old> --disable-interactivity`，避免离线 B 的 `--id` 软件源解析；无产品码时保留 `winget uninstall --id <Id> --exact --scope <old> --disable-interactivity`。machine 卸载复用提升执行器。退出码成功后再次 list；旧 scope 仍存在或结果未知即停止，不安装新 scope。
 
 卸载验证通过后安装目标 scope，再重新查询目标与旧 scope。只有退出码成功、目标存在且旧 scope 不再存在时才写 state。安装失败会明确记录“旧包已卸载、新包安装失败”；下一轮按未安装处理，不自动反向迁移。
 

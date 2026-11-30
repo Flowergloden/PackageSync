@@ -1529,6 +1529,16 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         )
         $missing | Should -BeNullOrEmpty
     }
+
+    It 'resolves a product code only from the requested installation scope' {
+        $entries = @(
+            [pscustomobject]@{ Key = '{USER}'; WinGetPackageIdentifier = 'dual.Scope'; Scope = 'user' },
+            [pscustomobject]@{ Key = '{MACHINE}'; WinGetPackageIdentifier = 'dual.Scope'; Scope = 'machine' }
+        )
+
+        Get-OSyncWingetInstalledProductCode -PackageId 'dual.Scope' -Scope 'machine' -UninstallEntries $entries | Should -Be '{MACHINE}'
+        Get-OSyncWingetInstalledProductCode -PackageId 'dual.Scope' -Scope 'user' -UninstallEntries $entries | Should -Be '{USER}'
+    }
 }
 
 Describe 'WingetApply: live scope detection + per-package migration confirmation' {
@@ -1654,6 +1664,29 @@ Describe 'WingetApply: live scope detection + per-package migration confirmation
 
         $state = Get-OSyncState -Category winget -StateDir $stateDir
         $state.winget['mig.Pkg'].version | Should -Be '26.02'
+    }
+
+    It 'machine -> user: confirmed offline migration uninstalls by the exact scoped ARP product code' {
+        $work = Join-Path $TestDrive 'mig-offline-product-code'
+        & $script:NewWork $work 'mig.Pkg'
+        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'not-installed'), (& $script:Det 'user'))
+        $script:consentAnswer = $true
+        $script:installQueue = @(0)
+        Mock Get-OSyncWingetInstalledProductCode { return '{11111111-2222-3333-4444-555555555555}' }
+
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-offline-product-code-state'))
+
+        $uninstall = @($script:calls | Where-Object { $_[0] -eq 'uninstall' })
+        $uninstall.Count | Should -Be 1
+        $uninstall[0] | Should -Contain '--product-code'
+        $uninstall[0] | Should -Contain '{11111111-2222-3333-4444-555555555555}'
+        $uninstall[0] | Should -Contain 'machine'
+        $uninstall[0] | Should -Not -Contain '--id'
+        $uninstall[0] | Should -Not -Contain '--exact'
+        $report.migrations[0].ScopeMigration | Should -Be 'completed'
+        Should -Invoke Get-OSyncWingetInstalledProductCode -Times 1 -Scope It -ParameterFilter {
+            $PackageId -eq 'mig.Pkg' -and $Scope -eq 'machine'
+        }
     }
 
     It 'machine -> user: EMPTY input declines by default - no uninstall, no install, status deferred, server never started' {
