@@ -386,16 +386,16 @@ function Get-OSyncWingetInstalledScope {
       unknown       - either probe timed out or failed with an unexpected
                       exit code - NO destructive decision may be taken
 
-    The probes deliberately do NOT pass --source: installed-package listing
-    reads the local ARP data, and pinning a source drags source resolution
-    into the query - on an offline B that stalls every probe into a timeout
-    (observed as ALL packages reporting 'unknown'/'ambiguous'). The
-    per-probe exit codes / timeout flags travel with the result so the
-    caller can render an actionable attention message.
+    The probes deliberately do NOT pass --source. winget nevertheless opens
+    configured sources before its local installed catalog; when that makes a
+    probe unreliable, Get-OSyncWingetLocalCatalogScopes reads winget's exact-ID
+    ARP metadata or the manifest's AppX family identity without a remote source.
+    Failure of both paths remains unknown - never an inferred absence.
 
     Live queries are authoritative (state 'scope' is diagnostic only).
     -UserQueryResult / -MachineQueryResult are test seams: pass synthetic
-    probe results to exercise the merge logic without a real winget.
+    probe results to exercise the merge logic without a real winget. Supplying
+    either seam also disables the local-catalog fallback for that call.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -405,6 +405,9 @@ function Get-OSyncWingetInstalledScope {
 
         [Parameter(Mandatory = $true)]
         [string]$PackageId,
+
+        [Parameter(Mandatory = $false)]
+        [string]$PackageDir = '',
 
         [Parameter(Mandatory = $false)]
         [int]$TimeoutMs = 30000,
@@ -432,6 +435,34 @@ function Get-OSyncWingetInstalledScope {
 
     $user = Resolve-OSyncWingetScopeProbe -Result $UserQueryResult -PackageId $PackageId
     $machine = Resolve-OSyncWingetScopeProbe -Result $MachineQueryResult -PackageId $PackageId
+    $originalUserExitCode = [int]$UserQueryResult.ExitCode
+    $originalMachineExitCode = [int]$MachineQueryResult.ExitCode
+    $localCatalogFallbackUsed = $false
+    $localCatalogError = $null
+
+    if (($user -eq 'unknown' -or $machine -eq 'unknown') -and
+        -not $PSBoundParameters.ContainsKey('UserQueryResult') -and
+        -not $PSBoundParameters.ContainsKey('MachineQueryResult')) {
+        $local = Get-OSyncWingetLocalCatalogScopes -WingetExe $WingetExe -PackageId $PackageId -PackageDir $PackageDir
+        if ($local.Reliable) {
+            $localCatalogFallbackUsed = $true
+            $UserQueryResult = [pscustomobject]@{
+                ExitCode = 0
+                TimedOut = $false
+                Output   = ((@($PackageId) * [int]$local.UserCount) -join "`r`n")
+            }
+            $MachineQueryResult = [pscustomobject]@{
+                ExitCode = 0
+                TimedOut = $false
+                Output   = ((@($PackageId) * [int]$local.MachineCount) -join "`r`n")
+            }
+            $user = Resolve-OSyncWingetScopeProbe -Result $UserQueryResult -PackageId $PackageId
+            $machine = Resolve-OSyncWingetScopeProbe -Result $MachineQueryResult -PackageId $PackageId
+        }
+        else {
+            $localCatalogError = [string]$local.Error
+        }
+    }
 
     $status = 'not-installed'
     if ($user -eq 'unknown' -or $machine -eq 'unknown') {
@@ -449,10 +480,12 @@ function Get-OSyncWingetInstalledScope {
         Status         = $status
         User           = $user
         Machine        = $machine
-        UserExitCode   = [int]$UserQueryResult.ExitCode
-        MachineExitCode = [int]$MachineQueryResult.ExitCode
+        UserExitCode   = $originalUserExitCode
+        MachineExitCode = $originalMachineExitCode
         UserTimedOut   = [bool]$UserQueryResult.TimedOut
         MachineTimedOut = [bool]$MachineQueryResult.TimedOut
+        LocalCatalogFallback = $localCatalogFallbackUsed
+        LocalCatalogError = $localCatalogError
     }
 }
 

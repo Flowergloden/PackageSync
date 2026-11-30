@@ -9,7 +9,7 @@ B 端 packages 任务默认以 SYSTEM 身份运行且普通 winget 包优先使�
 - 将 `PakageSync-Apply-Packages` 的默认主体改为执行注册的管理员 User（S4U、RunLevel Highest），保留显式 SYSTEM 注册选项，不自动切换 SYSTEM。
 - A 端普通包下载与 B 端普通包安装统一先使用 `user` scope；仅命中明确的 scope 错误白名单时，以 `machine` scope 重试一次。Python/Node runtime bootstrap 继续使用 machine scope。
 - machine 安装或卸载需要提升时，已有管理员令牌的进程直接执行；交互式非提升进程使用 Windows `sudo --inline`；非交互非提升进程不得发起可能等待 UAC 的调用。
-- 在包级 state-match、同代 NO-OP 和内容等价跳过之前检测实际已装 scope。目标 scope 与已装 scope 不一致时，交互式 apply 逐包询问是否卸载旧 scope 并安装新 scope，默认拒绝；无人值守任务跳过迁移并等待手动确认。
+- 在包级 state-match、同代 NO-OP 和内容等价跳过之前检测实际已装 scope。普通 `winget list` 隐式打开配置源失败时，改读 winget 精确 ARP 身份或 MSIX/AppX family 安装记录；本地身份不完整仍按 unknown 处理。目标 scope 与已装 scope 不一致时，交互式 apply 逐包询问是否卸载旧 scope 并安装新 scope，默认拒绝；无人值守任务跳过迁移并等待手动确认。
 - 已确认迁移必须按旧 scope 精确卸载，卸载成功后再安装并验证新 scope；双 scope、多实例或检测结果未知时不得自动卸载。拒绝、延迟或失败的迁移不得推进 winget `lastApplied`。
 - 报告与日志记录实际已装 scope、目标 scope、每次安装/卸载尝试及迁移结果。配置备份、配置迁移和数据保留不在本变更范围内。
 - **BREAKING**：以 user→machine 策略取代现有 portable machine→user 降级；`winget.scope` 不再选择普通包或 runtime 的首选 scope，旧配置中的该键仍可解析，避免已有 B 本地配置失效。

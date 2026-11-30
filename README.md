@@ -342,7 +342,7 @@ winget delta 仅从现在 repo 复制新增/变化文件及当前 `files.json`�
 
 user-first 策略下，已安装包的实际 scope 与目标 scope（普通包 = user）不一致时不会静默重装，而是走确认迁移：
 
-- **检测优先**：每轮 apply 对清单内每个包先执行两次精确 `winget list --scope` 查询（单轮缓存；退出码与精确 ID 行数判定，不依赖“找不到”的本地化文本；未安装返回码 `0x8A150014`）。结果分 user / machine / not-installed / both / multiple / unknown。
+- **检测优先**：每轮 apply 对清单内每个包先执行两次精确 `winget list --scope` 查询（单轮缓存；退出码与精确 ID 行数判定，不依赖“找不到”的本地化文本；未安装返回码 `0x8A150014`）。普通 `list` 即使不传 `--source` 也会先打开配置源；若无网导致该步骤失败，自动改读 winget 自己写入的精确 `WinGetPackageIdentifier` ARP 元数据（HKCU=user、HKLM=machine），MSIX/AppX 按清单 `PackageFamilyName` 查询当前用户安装记录，不访问或修改源配置。结果分 user / machine / not-installed / both / multiple / unknown；本地身份元数据不可读或不完整时仍为 unknown，检测结果带 `LocalCatalogFallback/LocalCatalogError` 诊断字段。
 - **逐包确认，默认拒绝**：machine→user（或健康 user 包需提升到 machine）逐包提示，列出包 ID、旧/新 scope 与**“应用配置和用户数据可能丢失，不做备份或迁移”**警告；直接回车或任何非明确肯定输入均视为拒绝（`declined`），旧包保持不变。
 - **确认后的事务**：仅对单实例旧 scope 执行 `winget uninstall --id <Id> --exact --scope <旧scope>`（machine 卸载经提升执行器），卸载成功且复查为未安装后才安装目标 scope，再双侧复查；三者齐备才写成功 state。卸载失败或复查仍见旧 scope → 不安装目标；新装失败 → 报告明确「旧包已卸载、新包安装失败」的中间态、不写成功 state，下一轮按未安装重装目标 scope。
 - **无人值守 deferred**：计划任务（`-NonInteractive`）不提示、不卸载、不安装，记录 `deferred`，其他包照常处理；winget 类别 `lastApplied` 不推进，下轮再候手动确认。双 scope、多实例或检测 unknown 一律 `ambiguous`，永不自动卸载。整轮 `outcome=deferred`，入口退出码非零以便计划任务标记可见，但属 attention 语义而非安装硬错误（真正安装/卸载失败仍走 `failed` 聚合）。

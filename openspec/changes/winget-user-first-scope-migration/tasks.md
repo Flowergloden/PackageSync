@@ -46,3 +46,4 @@
 - [x] 7.1 全量扫描并更新仍描述 machine-first、portable 降级或 SYSTEM 默认的源码注释与测试说明，确认无旧行为文案残留，运行 `Invoke-Pester tests -PassThru` 全量单元测试通过。
 - [x] 7.2 用 fake winget 经真实 `sudo --inline` 做集成探测，验证内联输出、工作目录和非零退出码回传；只执行合成命令，不安装或卸载真实包，并将结果记录到测试输出。
 - [x] 7.3 运行 openspec strict 校验与最终 git diff/status 审查，确认所有规格场景均有对应实现测试、仅预期文件变化且无测试临时产物。
+- [x] 7.4 修复无网时普通 `winget list` 隐式打开配置源失败导致的全部 unknown：源失败后读取 winget 精确 ARP 身份与 MSIX/AppX family 安装记录恢复 scope 分类，两条路径均失败仍禁止破坏性操作；覆盖离线恢复、多实例与 fail-closed 回归并运行 winget/编排测试。

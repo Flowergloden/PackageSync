@@ -117,9 +117,16 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 - **THEN** 系统不得直接返回 NO-OP
 - **AND** 保持 winget 类别待处理
 
+#### Scenario: 无网时配置源打开失败
+
+- **WHEN** 精确 `winget list` 在读取本地已安装视图前因打开配置源失败而退出
+- **THEN** 系统改读 winget 写入的精确 `WinGetPackageIdentifier` ARP 元数据，MSIX/AppX 按清单 `PackageFamilyName` 查询本机安装记录并重新分类
+- **AND** 不得通过添加或删除 `--source` 参数假定可绕过源初始化
+- **AND** 本地身份元数据不可读或不完整时不得推断为未安装
+
 #### Scenario: 查询结果不明确
 
-- **WHEN** scope 查询超时、失败、双 scope 命中或同一 scope 返回多条记录
+- **WHEN** scope 查询与本地目录降级均超时或失败、双 scope 命中或同一 scope 返回多条记录
 - **THEN** 系统记录 attention-required 且不得自动卸载或宣称同步完成
 
 ### Requirement: 健康已装包迁移必须逐包确认

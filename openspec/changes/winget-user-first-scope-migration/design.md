@@ -38,7 +38,7 @@
 在 `Winget.Common.ps1` 中提供两组纯逻辑和一组执行边界：
 
 - `Test-OSyncWingetNeedsMachineScopeRetry`：所有包识别无适用安装器与 `0x80070005`；portable 额外识别 052/054/057。调用方另行执行 portable 和 user-only/MSIX/AppX 门控。
-- 已装 scope 分类器：合并两次精确 `winget list` 的退出码、超时和精确 ID 行数，输出 `user/machine/not-installed/both/multiple/unknown`。任一查询不可靠即不得做破坏性判断。
+- 已装 scope 分类器：合并两次精确 `winget list` 的退出码、超时和精确 ID 行数，输出 `user/machine/not-installed/both/multiple/unknown`。普通 `list` 即使不传 `--source` 也会先打开配置源；查询不可靠时改读 winget 自己写入的精确 `WinGetPackageIdentifier` ARP 元数据（HKCU=user、HKLM=machine），MSIX/AppX 则按清单 `PackageFamilyName` 查询当前用户 AppX。两条路径都不可靠或本地身份元数据不完整即不得做破坏性判断。
 - 提升执行器：接收完整 winget 参数和是否需要 machine 提升。已有管理员令牌时沿用 `Invoke-OSyncWingetInstall`；否则仅交互路径允许 `sudo --inline <绝对winget路径> ...`，并复用现有 stdout/stderr 捕获、超时和退出码结构。
 
 A 端 `winget download --scope machine` 不需要管理员令牌，直接走下载重试器。B 端 runtime 也继续走 bootstrap 原有机器级路径，不在普通包提升执行器中追加 sudo 行为。
@@ -101,7 +101,7 @@ A 端 `winget download --scope machine` 不需要管理员令牌，直接走下�
 
 ## Risks / Trade-offs
 
-- **[旧 winget 不支持 scope list]** → 查询归为 unknown/deferred，禁止自动卸载；运维需升级 App Installer 或手动处理，不猜测注册表替代真相。
+- **[旧 winget 不支持 scope list 或配置源打开失败]** → 仅改读 winget 自己写入的精确 ARP 身份或 MSIX family 记录，不凭 DisplayName 猜测；本地身份也不完整时归为 unknown/deferred并禁止自动卸载。
 - **[本地化输出或重复 ID 解析错误]** → 退出码与精确 ID 行共同判定，多行即 multiple；不用“找不到”本地化文本作为唯一依据。
 - **[sudo 被取消或 UAC 不可见]** → 仅交互路径调用，取消按失败返回；非交互未提升直接报可操作错误。
 - **[卸载后新装失败导致包暂时缺失]** → 明确报告中间态、不写成功 state，下轮按未安装重试目标 scope；不做配置或数据回滚。

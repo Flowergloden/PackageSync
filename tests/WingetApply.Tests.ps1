@@ -899,6 +899,7 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
 Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.LocalCatalog.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\ManifestParse.ps1')
@@ -995,6 +996,95 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         }
         (($script:probes[0] -join ' ') | Should -BeLike '*--scope user*')
         (($script:probes[1] -join ' ') | Should -BeLike '*--scope machine*')
+    }
+
+    It 'uses local installation records when list exits while opening sources offline' {
+        $script:probes = @()
+        Mock Invoke-OSyncWingetInstall {
+            param($WingetExe, $Arguments, $TimeoutMs)
+            $script:probes += , @($Arguments)
+            return (& $script:Probe -ExitCode -1978335157 -Output 'Failed when opening source(s)')
+        }
+        Mock Get-OSyncWingetLocalCatalogScopes {
+            return [pscustomobject]@{ Reliable = $true; UserCount = 1; MachineCount = 0; Error = $null }
+        }
+
+        $r = Get-OSyncWingetInstalledScope -WingetExe 'C:\fake\winget.exe' -PackageId 'pkg.a'
+
+        $r.Status | Should -Be 'user'
+        $r.User | Should -Be 'present'
+        $r.Machine | Should -Be 'absent'
+        $r.LocalCatalogFallback | Should -BeTrue
+        $r.UserExitCode | Should -Be -1978335157
+        $r.MachineExitCode | Should -Be -1978335157
+        $script:probes.Count | Should -Be 2
+        Should -Invoke Get-OSyncWingetLocalCatalogScopes -Times 1 -Scope It
+    }
+
+    It 'preserves multiple and both classifications from the local catalog fallback' {
+        Mock Invoke-OSyncWingetInstall {
+            return (& $script:Probe -ExitCode -1978335157 -Output 'Failed when opening source(s)')
+        }
+        Mock Get-OSyncWingetLocalCatalogScopes {
+            return [pscustomobject]@{ Reliable = $true; UserCount = 2; MachineCount = 1; Error = $null }
+        }
+
+        $r = Get-OSyncWingetInstalledScope -WingetExe 'C:\fake\winget.exe' -PackageId 'pkg.a'
+
+        $r.Status | Should -Be 'multiple'
+        $r.User | Should -Be 'multiple'
+        $r.Machine | Should -Be 'present'
+        $r.LocalCatalogFallback | Should -BeTrue
+    }
+
+    It 'fails closed when both source-dependent list and the local catalog are unreliable' {
+        Mock Invoke-OSyncWingetInstall {
+            return (& $script:Probe -ExitCode -1978335157 -Output 'Failed when opening source(s)')
+        }
+        Mock Get-OSyncWingetLocalCatalogScopes {
+            return [pscustomobject]@{ Reliable = $false; UserCount = 0; MachineCount = 0; Error = 'local catalog unavailable' }
+        }
+
+        $r = Get-OSyncWingetInstalledScope -WingetExe 'C:\fake\winget.exe' -PackageId 'pkg.a'
+
+        $r.Status | Should -Be 'unknown'
+        $r.User | Should -Be 'unknown'
+        $r.Machine | Should -Be 'unknown'
+        $r.LocalCatalogFallback | Should -BeFalse
+        $r.LocalCatalogError | Should -Be 'local catalog unavailable'
+    }
+
+    It 'counts only exact winget ARP identities and their recorded scopes in the local fallback' {
+        $entries = @(
+            [pscustomobject]@{ WinGetPackageIdentifier = 'pkg.a'; Scope = 'user' },
+            [pscustomobject]@{ WinGetPackageIdentifier = 'pkg.a'; Scope = 'machine' },
+            [pscustomobject]@{ WinGetPackageIdentifier = 'pkg.a.extra'; Scope = 'user' },
+            [pscustomobject]@{ WinGetPackageIdentifier = 'other.pkg'; Scope = 'machine' }
+        )
+
+        $r = Get-OSyncWingetLocalCatalogScopes -WingetExe 'C:\fake\winget.exe' -PackageId 'pkg.a' -InstalledEntries $entries
+
+        $r.Reliable | Should -BeTrue
+        $r.UserCount | Should -Be 1
+        $r.MachineCount | Should -Be 1
+    }
+
+    It 'uses PackageFamilyName for MSIX and fails closed when that identity is missing' {
+        $pkgDir = Join-Path $TestDrive 'local-msix'
+        New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+        $yaml = Join-Path $pkgDir 'msix.yaml'
+        [System.IO.File]::WriteAllText($yaml, "PackageIdentifier: pkg.a`nInstallers:`n  - InstallerType: msix`n    PackageFamilyName: Contoso.Pkg_abc123")
+
+        $r = Get-OSyncWingetLocalCatalogScopes -WingetExe 'C:\fake\winget.exe' -PackageId 'pkg.a' -PackageDir $pkgDir `
+            -AppxPackages @([pscustomobject]@{ PackageFamilyName = 'Contoso.Pkg_abc123' })
+        $r.Reliable | Should -BeTrue
+        $r.UserCount | Should -Be 1
+        $r.MachineCount | Should -Be 0
+
+        [System.IO.File]::WriteAllText($yaml, "PackageIdentifier: pkg.a`nInstallers:`n  - InstallerType: msix")
+        $r = Get-OSyncWingetLocalCatalogScopes -WingetExe 'C:\fake\winget.exe' -PackageId 'pkg.a' -PackageDir $pkgDir -AppxPackages @()
+        $r.Reliable | Should -BeFalse
+        $r.Error | Should -BeLike '*PackageFamilyName*'
     }
 
     It 'classifies CRLF-terminated winget list output correctly (row counting is line-based)' {

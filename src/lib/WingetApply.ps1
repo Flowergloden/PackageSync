@@ -507,7 +507,7 @@ function Invoke-OSyncWingetScopeMigration {
     }
 
     # Post-uninstall FRESH query (round cache bypassed by design).
-    $post = Get-OSyncWingetInstalledScope -WingetExe $WingetExe -PackageId $Entry.Id
+    $post = Get-OSyncWingetInstalledScope -WingetExe $WingetExe -PackageId $Entry.Id -PackageDir $ManifestDir
     if ($uninstall.TimedOut -or $uninstall.ExitCode -ne 0 -or $post.Status -ne 'not-installed') {
         return [pscustomobject]@{
             Id             = $Entry.Id
@@ -525,7 +525,7 @@ function Invoke-OSyncWingetScopeMigration {
         -Elevate:($TargetScope -eq 'machine') -NonInteractive:$NonInteractive
 
     # Two-sided FRESH re-query: target present AND old scope gone.
-    $verify = Get-OSyncWingetInstalledScope -WingetExe $WingetExe -PackageId $Entry.Id
+    $verify = Get-OSyncWingetInstalledScope -WingetExe $WingetExe -PackageId $Entry.Id -PackageDir $ManifestDir
     if ($install.Outcome -eq 'ok' -and $verify.Status -eq $TargetScope) {
         $info = $null
         if (-not [string]::IsNullOrWhiteSpace($YamlPath) -and (Test-Path -LiteralPath $YamlPath -PathType Leaf)) {
@@ -608,7 +608,7 @@ function Get-OSyncWingetWhatIfScopePlan {
 
     $plan = @()
     foreach ($entry in $entries) {
-        $detection = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id
+        $detection = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id -PackageDir (Join-Path $RepoRoot ('winget\{0}' -f $entry.Id))
         $action = switch ($detection.Status) {
             'user' { 'already in target scope (user)' }
             'machine' { 'WOULD MIGRATE machine -> user (requires interactive confirmation; configuration/data are NOT backed up)' }
@@ -691,7 +691,7 @@ function Get-OSyncWingetStateDrift {
 
     $drift = @()
     foreach ($entry in $recordedEntries) {
-        $detection = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id
+        $detection = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id -PackageDir (Join-Path $WorkDir ('winget\{0}' -f $entry.Id))
         if ($detection.Status -ne 'user') {
             $drift += [pscustomobject]@{ Id = $entry.Id; Status = $detection.Status }
         }
@@ -1221,7 +1221,7 @@ function Invoke-OSyncWingetApply {
         # Live scope detection (cached for the whole round).
         $detectKey = $entry.Id.ToLowerInvariant()
         if (-not $scopeDetections.ContainsKey($detectKey)) {
-            $scopeDetections[$detectKey] = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id
+            $scopeDetections[$detectKey] = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id -PackageDir $pkgDir
         }
         $detection = $scopeDetections[$detectKey]
 
