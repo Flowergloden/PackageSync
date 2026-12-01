@@ -22,9 +22,9 @@
   (incl. omitting -Category) runs the PACKAGES/SYSTEM round. The two
   scheduled tasks pin their -Category accordingly (todo 17).
 
-  -WhatIf performs ZERO changes: the repository and state are read, winget
-  installation presence is queried, a per-category "would install/update"
-  report is produced, and no bootstrap /
+  -WhatIf performs ZERO changes: the repository, local application records
+  and manifest versions are read without invoking winget, a per-category
+  "would install/update" report is produced, and no bootstrap /
   work copy / apply / self-refresh / cleanup happens (the log directory is
   created as an operational artifact - same convention as the bootstrap).
 
@@ -35,10 +35,8 @@
   is unaffected and always bootstraps (it has no Python/Node/Verdaccio and
   could not apply anything otherwise).
 
-  -NonInteractive marks the round as scheduled-task semantics (design #8):
-  winget scope migrations are deferred instead of prompting, and no
-  UAC-dependent path runs. The packages scheduled task sets it explicitly;
-  a manual interactive run omits it to confirm migrations per package.
+  -NonInteractive marks the round as scheduled-task semantics: no
+  UAC-dependent path runs. The packages scheduled task sets it explicitly.
 
   QA seams (production uses the defaults): -VerdaccioTaskName /
   -WingetSettingsTaskName let a QA run use clearly temp-named scheduled
@@ -56,10 +54,8 @@ param(
     [Parameter(Mandatory = $false)]
     [switch]$WhatIf,
 
-    # Scheduled-task semantics (design #8): the round NEVER prompts and never
-    # runs a UAC-dependent path; packages needing confirmation are deferred.
-    # The packages task registers this switch explicitly; a manual run omits
-    # it so an interactive session may confirm scope migrations.
+    # Scheduled-task semantics: the round never prompts and never runs a
+    # UAC-dependent path. The packages task registers this switch explicitly.
     [Parameter(Mandatory = $false)]
     [switch]$NonInteractive,
 

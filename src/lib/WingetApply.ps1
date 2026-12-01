@@ -53,9 +53,9 @@
         a user-scope attempt failed with a whitelisted scope error and the
         machine-scope retry was executed through the elevation executor)
     satisfied entries:    { Id, Version, Sha256, ExitCode, Scope, ScopeEscalated, ScopeAttempts }
-    skipped entries:      { Id, Version, Sha256, Reason='state-match' }
-        (P2 incremental: state record EXACTLY matches the work copy manifest
-        and winget list confirms that the package is still installed)
+    skipped entries:      { Id, Version, Reason='state-match' }
+        (P2 incremental: the local application record has the same package
+        version; installer hashes and live installation state are not queried)
     failed entries:       { Id, ExitCode, Output, ScopeAttempts = [...] }
         (always retains every attempt with its scope and exit code)
 
@@ -65,9 +65,10 @@
   InstallerFallbackUrls port differs from config.httpPort the function fails
   fast BEFORE the HTTP server is started.
 
-  winget.exe is RE-DERIVED every run via Resolve-OSyncWingetExePath - a path
-  read back from state is never executed (Oracle r3-B1). -WingetExePath is a
-  test seam only (same contract as Export-OSyncWinget).
+  winget.exe is RE-DERIVED only when at least one package needs installation;
+  a fully skipped round does not resolve or execute winget. A path read back
+  from state is never executed (Oracle r3-B1). -WingetExePath is a test seam
+  only (same contract as Export-OSyncWinget).
 
   USER-FIRST SCOPE (winget-user-first-scope-migration): regular packages are
   installed with --scope user FIRST (the removed config.winget.scope key is
@@ -84,8 +85,8 @@
   never retries. Best-effort cleanup (Invoke-OSyncWingetBestEffortCleanup)
   runs ONLY for portable-class partial failures (052/054/057), never for
   no-applicable-installer, never on the first-attempt success path, and its
-  failure never blocks the whitelisted retry. Healthy-package migration is a
-  separate confirmed path (design #5/#6), never an automatic cleanup.
+  failure never blocks the whitelisted retry. Regular apply does not perform
+  live installed-state detection or scope migration.
   ok entries: { Id, Version, Sha256, ExitCode, Scope, ScopeEscalated,
                ScopeAttempts = @(@{Scope,ExitCode},...) }
   The legacy ScopeFallback field is gone; ScopeEscalated=$true marks a
@@ -579,30 +580,17 @@ function Invoke-OSyncWingetScopeMigration {
     }
 }
 
-function Get-OSyncWingetWhatIfScopePlan {
+function Get-OSyncWingetWhatIfPlan {
     <#
     .SYNOPSIS
-    READ-ONLY per-package scope plan for the apply WhatIf report
-    (winget-user-first-scope-migration design #4): the same live two-probe
-    detection the real round uses, run against the repository package list,
-    WITHOUT any prompt, uninstall, install or sudo call.
-
-    .DESCRIPTION
-    Returns one entry per manifest package: @{ Id; Status; Action } where
-    Action is a human-readable plan line:
-      user          -> already in the target scope;
-      machine       -> would migrate machine->user (requires interactive confirmation);
-      not-installed -> would install (user-first);
-      both/multiple/unknown -> attention, no automatic action.
-    Returns $null when winget.exe cannot be resolved (the WhatIf report then
-    notes the scope plan is unavailable).
+    READ-ONLY per-package plan based on PakageSync's local application records.
+    No winget command, ARP/AppX query or installer hash comparison is used.
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [Parameter(Mandatory = $true)]$Config,
-        [Parameter(Mandatory = $false)][string]$WingetExePath
+        [Parameter(Mandatory = $true)]$Config
     )
 
     $packagesTxt = Join-Path $RepoRoot 'winget\packages.txt'
@@ -616,101 +604,31 @@ function Get-OSyncWingetWhatIfScopePlan {
     }
     if ($entries.Count -eq 0) { return @() }
 
-    $wingetExe = $WingetExePath
-    if ([string]::IsNullOrWhiteSpace($wingetExe)) { $wingetExe = Resolve-OSyncWingetExePath }
-    if ([string]::IsNullOrWhiteSpace($wingetExe)) { return $null }
+    $state = Get-OSyncState -Category 'winget' -Config $Config
+    $records = $state['winget']
+    if ($null -eq $records -or $records -isnot [System.Collections.IDictionary]) { $records = @{} }
 
     $plan = @()
     foreach ($entry in $entries) {
-        $detection = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id -PackageDir (Join-Path $RepoRoot ('winget\{0}' -f $entry.Id))
-        $action = switch ($detection.Status) {
-            'user' { 'already in target scope (user)' }
-            'machine' { 'WOULD MIGRATE machine -> user (requires interactive confirmation; configuration/data are NOT backed up)' }
-            'not-installed' { 'WOULD INSTALL (user-first)' }
-            default { "ATTENTION ($($detection.Status)): no automatic uninstall/install - manual review required" }
-        }
-        $plan += [pscustomobject]@{ Id = $entry.Id; Status = $detection.Status; Action = $action }
-    }
-    return $plan
-}
-
-function Get-OSyncWingetStateDrift {
-    <#
-    .SYNOPSIS
-    STRUCTURED WINGET DRIFT (winget-user-first-scope-migration): for every
-    state-recorded package, runs the live two-probe installed-scope query
-    (Get-OSyncWingetInstalledScope) and returns the packages whose live state
-    is NOT 'user' - the target scope for regular packages.
-
-    .DESCRIPTION
-    Returned entries: @{ Id; Status } with Status in:
-      not-installed - recorded but absent (must reinstall);
-      machine       - healthy machine-only install (scope drift -> confirmed
-                      migration decision in the apply round);
-      both/multiple/unknown - ambiguous: never auto-uninstalled, never
-                      claimed in sync; the category stays pending.
-    EVERY entry invalidates the state-match / same-generation NO-OP /
-    content-equivalent skips. A winget that cannot be resolved conservatively
-    reports ALL recorded packages as 'unknown' drift.
-    #>
-    [CmdletBinding()]
-    [OutputType([object[]])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$WorkDir,
-
-        [Parameter(Mandatory = $true)]
-        $Config,
-
-        [Parameter(Mandatory = $false)]
-        [string]$WingetExePath
-    )
-
-    $state = Get-OSyncState -Category 'winget' -Config $Config
-    $records = $state['winget']
-    if ($null -eq $records -or $records -isnot [System.Collections.IDictionary] -or $records.Count -eq 0) { return @() }
-
-    $packagesTxt = Join-Path $WorkDir 'winget\packages.txt'
-    if (-not (Test-Path -LiteralPath $packagesTxt -PathType Leaf)) {
-        throw "Get-OSyncWingetStateDrift: packages.txt not found: $packagesTxt"
-    }
-
-    $entries = @(Read-OSyncWingetList -Path $packagesTxt)
-    $runtimeTxt = Join-Path $WorkDir 'runtime\runtime-winget.txt'
-    if (Test-Path -LiteralPath $runtimeTxt -PathType Leaf) {
-        $runtimeIds = @(Read-OSyncWingetList -Path $runtimeTxt | ForEach-Object { $_.Id.ToLowerInvariant() })
-        $entries = @($entries | Where-Object { $runtimeIds -notcontains $_.Id.ToLowerInvariant() })
-    }
-
-    $recordedEntries = @()
-    foreach ($entry in $entries) {
+        $pkgDir = Join-Path $RepoRoot ('winget\{0}' -f $entry.Id)
+        $yamls = @(Get-ChildItem -LiteralPath $pkgDir -Filter '*.yaml' -File -ErrorAction SilentlyContinue)
+        $info = $null
+        if ($yamls.Count -gt 0) { $info = Get-OSyncWingetManifestInfo -YamlPath $yamls[0].FullName }
+        $record = $null
         foreach ($key in $records.Keys) {
             if ([string]::Equals([string]$key, $entry.Id, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $recordedEntries += $entry
+                $record = $records[$key]
                 break
             }
         }
+        $isMatch = ($null -ne $info) -and ($null -ne $record) -and
+            ($record -is [System.Collections.IDictionary]) -and
+            ([string]::Equals([string]$record['version'], [string]$info.PackageVersion, [System.StringComparison]::OrdinalIgnoreCase))
+        $status = $(if ($isMatch) { 'recorded' } elseif ($null -ne $record) { 'update-available' } else { 'not-recorded' })
+        $action = $(if ($isMatch) { 'already recorded locally; no install' } else { 'WOULD INSTALL OR UPDATE (user-first)' })
+        $plan += [pscustomobject]@{ Id = $entry.Id; Status = $status; Action = $action }
     }
-    if ($recordedEntries.Count -eq 0) { return @() }
-
-    $wingetExe = $WingetExePath
-    if ([string]::IsNullOrWhiteSpace($wingetExe)) {
-        $wingetExe = Resolve-OSyncWingetExePath
-    }
-    if ([string]::IsNullOrWhiteSpace($wingetExe)) {
-        # Conservative: without a winget to query, no recorded package can
-        # prove it is in sync.
-        return @($recordedEntries | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Status = 'unknown' } })
-    }
-
-    $drift = @()
-    foreach ($entry in $recordedEntries) {
-        $detection = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id -PackageDir (Join-Path $WorkDir ('winget\{0}' -f $entry.Id))
-        if ($detection.Status -ne 'user') {
-            $drift += [pscustomobject]@{ Id = $entry.Id; Status = $detection.Status }
-        }
-    }
-    return $drift
+    return $plan
 }
 
 <#
@@ -1125,12 +1043,12 @@ function Invoke-OSyncWingetApply {
         $Config,
 
         # Test seam: unit tests inject a fake winget; production re-derives
-        # the real winget.exe via Resolve-OSyncWingetExePath every run.
+        # the real winget.exe only when an install or update is pending.
         [Parameter(Mandatory = $false)]
         [string]$WingetExePath,
 
-        # Scheduled-task semantics (design #8): NEVER prompt and NEVER run a
-        # UAC-dependent path; packages needing confirmation are deferred.
+        # Scheduled-task semantics: NEVER prompt and NEVER run a
+        # UAC-dependent path.
         [Parameter(Mandatory = $false)]
         [switch]$NonInteractive
     )
@@ -1148,16 +1066,8 @@ function Invoke-OSyncWingetApply {
     $httpPort = [int]$Config.httpPort
     $arch = [string]$Config.winget.architecture
 
-    # winget.exe RE-DERIVED this run - never a path read back from state.
-    if (-not [string]::IsNullOrWhiteSpace($WingetExePath)) {
-        $wingetExe = $WingetExePath
-    }
-    else {
-        $wingetExe = Resolve-OSyncWingetExePath
-        if ($null -eq $wingetExe) {
-            throw 'Invoke-OSyncWingetApply: winget.exe not found under C:\Program Files\WindowsApps (App Installer not installed?).'
-        }
-    }
+    $wingetExe = $WingetExePath
+    $wingetVersion = ''
 
     # Port-coupling guard BEFORE the server starts (fail-fast, Oracle r7-4).
     $mismatch = Get-OSyncWingetPortMismatch -WorkDir $workFull -HttpPort $httpPort
@@ -1179,23 +1089,6 @@ function Invoke-OSyncWingetApply {
     }
     $toInstall = @($entries | Where-Object { $runtimeIds -notcontains $_.Id.ToLowerInvariant() })
 
-    # winget version for the report. EAP is scoped to Continue around the
-    # native call: PS 5.1 turns native stderr into a terminating
-    # NativeCommandError under EAP=Stop (learnings.md).
-    $wingetVersion = ''
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $versionOutput = & $wingetExe '--version' 2>&1 | Out-String
-        $wingetVersion = $versionOutput.Trim()
-    }
-    catch {
-        $wingetVersion = '(unknown)'
-    }
-    finally {
-        $ErrorActionPreference = $prevEap
-    }
-
     if ($toInstall.Count -eq 0) {
         Write-OSyncLog -Category 'winget' -Level 'Info' `
             -Message 'winget apply: no packages to install (packages.txt empty or all entries are runtime-excluded)' `
@@ -1214,23 +1107,14 @@ function Invoke-OSyncWingetApply {
         }
     }
 
-    # INCREMENTAL (P2): skip a package only when its state record EXACTLY
-    # matches the work copy manifest AND the live scope query confirms it.
-    # LIVE SCOPE DETECTION (design #4) runs FIRST for every package and is
-    # authoritative: state, version/SHA256 and presence all feed one decision.
-    # machine-only installs need a confirmed migration; both/multiple/unknown
-    # are attention-deferred and NEVER auto-uninstalled.
     $applyState = Get-OSyncState -Category 'winget' -Config $Config
     $wingetRecords = $applyState['winget']
     if ($null -eq $wingetRecords -or $wingetRecords -isnot [System.Collections.IDictionary]) {
         $wingetRecords = @{}
     }
 
-    $scopeDetections = @{}
     $pendingInstall = @()
-    $migrationPending = @()
     $skipped = @()
-    $migrations = @()
     foreach ($entry in $toInstall) {
         $pkgDir = Join-Path $workFull ('winget\{0}' -f $entry.Id)
         $yamls = @(Get-ChildItem -LiteralPath $pkgDir -Filter '*.yaml' -File -ErrorAction SilentlyContinue)
@@ -1239,15 +1123,6 @@ function Invoke-OSyncWingetApply {
             $info = Get-OSyncWingetManifestInfo -YamlPath $yamls[0].FullName
         }
 
-        # Live scope detection (cached for the whole round).
-        $detectKey = $entry.Id.ToLowerInvariant()
-        if (-not $scopeDetections.ContainsKey($detectKey)) {
-            $scopeDetections[$detectKey] = Get-OSyncWingetInstalledScope -WingetExe $wingetExe -PackageId $entry.Id -PackageDir $pkgDir
-        }
-        $detection = $scopeDetections[$detectKey]
-
-        # Case-insensitive key scan (bulletproof across JSON round-trips;
-        # the package count is tiny so a linear scan is fine).
         $record = $null
         foreach ($k in $wingetRecords.Keys) {
             if ([string]::Equals([string]$k, $entry.Id, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -1257,109 +1132,61 @@ function Invoke-OSyncWingetApply {
         }
 
         $isMatch = ($null -ne $info) -and
-                   ($null -ne $info.PackageVersion) -and
-                   ($null -ne $info.InstallerSha256) -and
+                   (-not [string]::IsNullOrWhiteSpace([string]$info.PackageVersion)) -and
                    ($null -ne $record) -and
                    ($record -is [System.Collections.IDictionary]) -and
-                   ([string]::Equals([string]$record['version'], [string]$info.PackageVersion, [System.StringComparison]::OrdinalIgnoreCase)) -and
-                   ([string]::Equals(([string]$record['sha256']).ToLowerInvariant(), [string]$info.InstallerSha256, [System.StringComparison]::Ordinal))
+                   ([string]::Equals([string]$record['version'], [string]$info.PackageVersion, [System.StringComparison]::OrdinalIgnoreCase))
 
-        # Target scope decision (design #5): every regular package targets
-        # user first. A healthy machine-only install must migrate (confirmed).
-        if ($detection.Status -eq 'machine') {
-            $migrationPending += [pscustomobject]@{ Entry = $entry; Detection = $detection; Info = $info; YamlPath = $(if ($yamls.Count -gt 0) { $yamls[0].FullName } else { $null }) }
-            continue
-        }
-        if ($detection.Status -in @('both', 'multiple', 'unknown')) {
-            $decision = Resolve-OSyncWingetMigrationDecision -InstalledStatus $detection.Status -NonInteractive:$NonInteractive
-            $detail = $detection.Status
-            if ($detection.Status -eq 'unknown') {
-                $detail = ("unknown (user-probe exit {0} timedOut={1}; machine-probe exit {2} timedOut={3}) - probe unreliable" -f
-                    $detection.UserExitCode, $detection.UserTimedOut, $detection.MachineExitCode, $detection.MachineTimedOut)
-            }
-            $migrations += [pscustomobject]@{
-                Id             = $entry.Id
-                InstalledScope = $detection.Status
-                TargetScope    = 'user'
-                ScopeMigration = $decision
-                UninstallAttempt = $null
-                Message        = ("live scope query returned '{0}' - never auto-uninstalling; manual attention required" -f $detail)
-            }
-            Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                -Message ("winget package {0}: scope query '{1}' - migration deferred (attention required)" -f $entry.Id, $detail) `
-                -Data @{ Id = $entry.Id; Status = $detection.Status; UserExitCode = $detection.UserExitCode; MachineExitCode = $detection.MachineExitCode; UserTimedOut = $detection.UserTimedOut; MachineTimedOut = $detection.MachineTimedOut } -Config $Config | Out-Null
-            continue
-        }
-
-        # user / not-installed: the normal path.
-        if ($isMatch -and $detection.Status -eq 'user') {
+        if ($isMatch) {
             $skipped += [pscustomobject]@{
                 Id      = $entry.Id
                 Version = $info.PackageVersion
-                Sha256  = $info.InstallerSha256
                 Reason  = 'state-match'
             }
             Write-OSyncLog -Category 'winget' -Level 'Info' `
-                -Message ("winget package {0}@{1} already applied and still installed at user scope (state match) - install skipped" -f $entry.Id, $info.PackageVersion) `
-                -Data @{ Id = $entry.Id; Version = $info.PackageVersion; Sha256 = $info.InstallerSha256 } -Config $Config | Out-Null
+                -Message ("winget package {0}@{1} matches the local application record - install skipped" -f $entry.Id, $info.PackageVersion) `
+                -Data @{ Id = $entry.Id; Version = $info.PackageVersion } -Config $Config | Out-Null
             continue
-        }
-        if ($isMatch) {
-            Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                -Message ("winget package {0}@{1} has a matching state record but is not installed at user scope - reinstalling" -f $entry.Id, $info.PackageVersion) `
-                -Data @{ Id = $entry.Id; Version = $info.PackageVersion; Sha256 = $info.InstallerSha256 } -Config $Config | Out-Null
         }
         $pendingInstall += $entry
     }
 
-    # Pre-server migration consent (design #6): prompt per package BEFORE any
-    # server/install work; empty input and anything but an explicit yes are a
-    # DECLINE. Non-interactive rounds never prompt - everything defers.
-    $confirmedMigrations = @()
-    foreach ($mp in $migrationPending) {
-        $consent = $false
-        if (-not $NonInteractive) {
-            $consent = Request-OSyncWingetMigrationConsent -Id $mp.Entry.Id -InstalledScope 'machine' -TargetScope 'user'
-        }
-        $decision = Resolve-OSyncWingetMigrationDecision -InstalledStatus 'machine' -NonInteractive:$NonInteractive -Consent:$consent
-        if ($decision -eq 'confirmed') {
-            $confirmedMigrations += $mp
-            Write-OSyncLog -Category 'winget' -Level 'Info' `
-                -Message ("winget package {0}: scope migration machine -> user CONFIRMED" -f $mp.Entry.Id) `
-                -Data @{ Id = $mp.Entry.Id; OldScope = 'machine'; TargetScope = 'user' } -Config $Config | Out-Null
-        }
-        else {
-            $migrations += [pscustomobject]@{
-                Id             = $mp.Entry.Id
-                InstalledScope = 'machine'
-                TargetScope    = 'user'
-                ScopeMigration = $decision
-                UninstallAttempt = $null
-                Message        = if ($decision -eq 'declined') { 'scope migration declined by operator (default)' } else { 'non-interactive round - migration deferred for manual confirmation' }
-            }
-            Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                -Message ("winget package {0}: scope migration machine -> user {1}" -f $mp.Entry.Id, $decision) `
-                -Data @{ Id = $mp.Entry.Id; ScopeMigration = $decision } -Config $Config | Out-Null
-        }
-    }
-
-    if ($pendingInstall.Count -eq 0 -and $confirmedMigrations.Count -eq 0) {
-        $openMigrations = @($migrations | Where-Object { $_.ScopeMigration -ne 'completed' })
+    if ($pendingInstall.Count -eq 0) {
         Write-OSyncLog -Category 'winget' -Level 'Info' `
-            -Message ("winget apply: all {0} package(s) already applied (state match); {1} migration decision(s) open - HTTP server not started" -f $skipped.Count, $openMigrations.Count) `
-            -Data @{ skipped = $skipped.Count; openMigrations = $openMigrations.Count } -Config $Config | Out-Null
+            -Message ("winget apply: all {0} package(s) match local application records; winget and HTTP server not started" -f $skipped.Count) `
+            -Data @{ skipped = $skipped.Count } -Config $Config | Out-Null
         return [pscustomobject]@{
             category        = 'winget'
-            wingetExe       = $wingetExe
-            wingetExeVersion = $wingetVersion
-            status          = $(if ($openMigrations.Count -gt 0) { 'deferred' } else { 'ok' })
+            wingetExe       = $null
+            wingetExeVersion = ''
+            status          = 'ok'
             ok              = @()
             satisfied       = @()
             skipped         = $skipped
             failed          = @()
-            migrations      = $migrations
+            migrations      = @()
             packagesTxt     = $packagesTxt
         }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($wingetExe)) {
+        $wingetExe = Resolve-OSyncWingetExePath
+        if ($null -eq $wingetExe) {
+            throw 'Invoke-OSyncWingetApply: winget.exe not found under C:\Program Files\WindowsApps (App Installer not installed?).'
+        }
+    }
+
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $versionOutput = & $wingetExe '--version' 2>&1 | Out-String
+        $wingetVersion = $versionOutput.Trim()
+    }
+    catch {
+        $wingetVersion = '(unknown)'
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
     }
 
     $server = $null
@@ -1438,69 +1265,6 @@ function Invoke-OSyncWingetApply {
             $scopeEscalated = $false
 
             if ($needsEscalation) {
-                # Healthy-package gate (design #5): a machine retry is a
-                # MIGRATION when a healthy user install already exists - it
-                # needs explicit confirmation and must NEVER be swallowed by
-                # the best-effort cleanup path.
-                $detectKey2 = $entry.Id.ToLowerInvariant()
-                $liveDet = $(if ($scopeDetections.ContainsKey($detectKey2)) { $scopeDetections[$detectKey2] } else { $null })
-                if ($null -ne $liveDet -and $liveDet.Status -eq 'user') {
-                    $consent = $false
-                    if (-not $NonInteractive) {
-                        $consent = Request-OSyncWingetMigrationConsent -Id $entry.Id -InstalledScope 'user' -TargetScope 'machine'
-                    }
-                    $decision = Resolve-OSyncWingetMigrationDecision -InstalledStatus 'user' -NonInteractive:$NonInteractive -Consent:$consent
-                    if ($decision -eq 'confirmed') {
-                        $yamlsNow = @(Get-ChildItem -LiteralPath $pkgDir -Filter '*.yaml' -File -ErrorAction SilentlyContinue)
-                        $migManifestDir = New-OSyncWingetManifestStaging -PackageDir $pkgDir -StagingRoot $stagingRoot
-                        $migEntry = Invoke-OSyncWingetScopeMigration -WingetExe $wingetExe -Entry $entry `
-                            -ManifestDir $migManifestDir -OldScope 'user' -TargetScope 'machine' `
-                            -Architecture $arch -Config $Config -YamlPath $(if ($yamlsNow.Count -gt 0) { $yamlsNow[0].FullName } else { $null }) `
-                            -NonInteractive:$NonInteractive
-                        $migrations += $migEntry
-                        if ($migEntry.ScopeMigration -eq 'completed') {
-                            $ok += [pscustomobject]@{
-                                Id             = $entry.Id
-                                Version        = $migEntry.Version
-                                Sha256         = $migEntry.Sha256
-                                ExitCode       = $migEntry.ExitCode
-                                Scope          = 'machine'
-                                ScopeEscalated = $true
-                                ScopeAttempts  = $attemptsReport
-                                InstalledScope = 'user'
-                                TargetScope    = 'machine'
-                                ScopeMigration = 'completed'
-                            }
-                        }
-                        else {
-                            $failure = [pscustomobject]@{
-                                Id            = $entry.Id
-                                ExitCode      = $(if ($null -ne $migEntry.ExitCode) { $migEntry.ExitCode } else { -1 })
-                                Output        = $migEntry.Message
-                                ScopeAttempts = $attemptsReport
-                            }
-                            $failed += $failure
-                            Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                                -Message ("winget package {0}: scope migration user -> machine FAILED - {1}" -f $entry.Id, $migEntry.Message) `
-                                -Data $failure -Config $Config | Out-Null
-                        }
-                    }
-                    else {
-                        $migrations += [pscustomobject]@{
-                            Id             = $entry.Id
-                            InstalledScope = 'user'
-                            TargetScope    = 'machine'
-                            ScopeMigration = $decision
-                            UninstallAttempt = $null
-                            Message        = if ($decision -eq 'declined') { 'scope migration declined by operator (default)' } else { 'non-interactive round - migration deferred for manual confirmation' }
-                        }
-                        Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                            -Message ("winget package {0}: healthy user install present; machine escalation treated as migration and {1}" -f $entry.Id, $decision) `
-                            -Data @{ Id = $entry.Id; ScopeMigration = $decision } -Config $Config | Out-Null
-                    }
-                    continue
-                }
-
                 $scopeEscalated = $true
                 Write-OSyncLog -Category 'winget' -Level 'Warning' `
                     -Message ("winget package {0}: user-scope install failed (exit {1}) - escalating once to machine scope" -f $entry.Id, $first.ExitCode) `
@@ -1601,46 +1365,6 @@ function Invoke-OSyncWingetApply {
                     -Data $failure -Config $Config | Out-Null
             }
         }
-
-        # Confirmed migrations (machine -> user, prompted before the server
-        # started): exact-scope uninstall, verify, install user, re-verify.
-        foreach ($mp in $confirmedMigrations) {
-            $pkgDir = Join-Path $workFull ('winget\{0}' -f $mp.Entry.Id)
-            $migManifestDir = New-OSyncWingetManifestStaging -PackageDir $pkgDir -StagingRoot $stagingRoot
-            $migEntry = Invoke-OSyncWingetScopeMigration -WingetExe $wingetExe -Entry $mp.Entry `
-                -ManifestDir $migManifestDir -OldScope 'machine' -TargetScope 'user' `
-                -Architecture $arch -Config $Config -YamlPath $mp.YamlPath -NonInteractive:$NonInteractive
-            $migrations += $migEntry
-            if ($migEntry.ScopeMigration -eq 'completed') {
-                $ok += [pscustomobject]@{
-                    Id             = $mp.Entry.Id
-                    Version        = $migEntry.Version
-                    Sha256         = $migEntry.Sha256
-                    ExitCode       = $migEntry.ExitCode
-                    Scope          = 'user'
-                    ScopeEscalated = $false
-                    ScopeAttempts  = @()
-                    InstalledScope = 'machine'
-                    TargetScope    = 'user'
-                    ScopeMigration = 'completed'
-                }
-                Write-OSyncLog -Category 'winget' -Level 'Info' `
-                    -Message ("winget package {0}: scope migration machine -> user completed" -f $mp.Entry.Id) `
-                    -Data @{ Id = $mp.Entry.Id } -Config $Config | Out-Null
-            }
-            else {
-                $failure = [pscustomobject]@{
-                    Id            = $mp.Entry.Id
-                    ExitCode      = $(if ($null -ne $migEntry.ExitCode) { $migEntry.ExitCode } else { -1 })
-                    Output        = $migEntry.Message
-                    ScopeAttempts = @()
-                }
-                $failed += $failure
-                Write-OSyncLog -Category 'winget' -Level 'Warning' `
-                    -Message ("winget package {0}: scope migration machine -> user FAILED - {1}" -f $mp.Entry.Id, $migEntry.Message) `
-                    -Data $failure -Config $Config | Out-Null
-            }
-        }
     }
     finally {
         if ($null -ne $server) {
@@ -1650,26 +1374,25 @@ function Invoke-OSyncWingetApply {
         }
     }
 
-    $openMigrationsFinal = @($migrations | Where-Object { $_.ScopeMigration -notin @('completed', 'failed') })
     Write-OSyncLog -Category 'winget' -Level 'Info' `
-        -Message ("winget apply round done: {0} ok, {1} satisfied, {2} skipped, {3} failed, {4} migration decision(s) open" -f $ok.Count, $satisfied.Count, $skipped.Count, $failed.Count, $openMigrationsFinal.Count) `
-        -Data @{ ok = $ok.Count; satisfied = $satisfied.Count; skipped = $skipped.Count; failed = $failed.Count; openMigrations = $openMigrationsFinal.Count } -Config $Config | Out-Null
+        -Message ("winget apply round done: {0} ok, {1} satisfied, {2} skipped, {3} failed" -f $ok.Count, $satisfied.Count, $skipped.Count, $failed.Count) `
+        -Data @{ ok = $ok.Count; satisfied = $satisfied.Count; skipped = $skipped.Count; failed = $failed.Count } -Config $Config | Out-Null
 
     if ($failed.Count -gt 0) {
         $ids = ($failed | ForEach-Object { $_.Id }) -join ', '
-        throw ("Invoke-OSyncWingetApply: {0} package(s) failed to install or migrate: {1}" -f $failed.Count, $ids)
+        throw ("Invoke-OSyncWingetApply: {0} package(s) failed to install: {1}" -f $failed.Count, $ids)
     }
 
     return [pscustomobject]@{
         category        = 'winget'
         wingetExe       = $wingetExe
         wingetExeVersion = $wingetVersion
-        status          = $(if ($openMigrationsFinal.Count -gt 0) { 'deferred' } else { 'ok' })
+        status          = 'ok'
         ok              = $ok
         satisfied       = $satisfied
         skipped         = $skipped
         failed          = $failed
-        migrations      = $migrations
+        migrations      = @()
         packagesTxt     = $packagesTxt
     }
 }

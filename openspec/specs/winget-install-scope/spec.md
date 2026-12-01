@@ -2,7 +2,7 @@
 
 ## Purpose
 
-PakageSync 需要明确 winget 包的首选安装 scope、失败后的跨 scope 重试、提升边界以及已装包 scope 适配，确保离线部署使用预期用户或机器环境。
+PakageSync 需要明确 winget 包的首选安装 scope、失败后的跨 scope 重试、提升边界以及独立本地版本记录，确保离线部署无需访问 winget 源即可幂等同步。
 
 ## Requirements
 
@@ -79,105 +79,81 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 - **THEN** 首次安装即使用 machine scope
 - **AND** 装后继续验证机器 PATH 与对应可执行文件可解析
 
-### Requirement: 已装 scope 检测优先于所有增量跳过
+### Requirement: 独立本地版本记录驱动所有增量跳过
 
-系统 SHALL 在 state-match、同代 NO-OP 和内容等价跳过前分别查询 user 与 machine 已装视图，结果 SHALL 区分 user、machine、未安装、双 scope、多实例和未知。
+系统 SHALL 以 `system-state.json` 中 PakageSync 自己写入的包 ID 与 `PackageVersion` 作为本地应用清单。state-match、同代 NO-OP、内容等价跳过和整轮快速 NO-OP MUST NOT 调用 `winget list`、查询 ARP/AppX 或比较安装器 SHA256。
 
-#### Scenario: state 匹配但 scope 不一致
+#### Scenario: 本地版本匹配
 
-- **WHEN** state 与当前清单匹配且目标为 user，但精确查询仅发现 machine 已装包
-- **THEN** 系统不得按 state-match 跳过
-- **AND** 进入 scope 迁移决策
+- **WHEN** 当前清单包 ID 与 `PackageVersion` 和本地记录一致
+- **THEN** 系统跳过该包且不解析或执行 winget
+- **AND** 不读取安装器 SHA256、ARP、AppX 或实际 scope
 
-#### Scenario: 同代 NO-OP 前发现 scope 漂移
+#### Scenario: 同代或内容等价
 
-- **WHEN** 当前代已全部应用但某个记录包的实际 scope 与目标不一致
-- **THEN** 系统不得直接返回 NO-OP
-- **AND** 保持 winget 类别待处理
+- **WHEN** 当前代已应用或类别内容与已验证基线等价
+- **THEN** 系统直接跳过，不因实际安装状态、scope 或本地注册表视图重新打开该类别
 
-#### Scenario: 无网时配置源打开失败
+#### Scenario: 无网或没有任何 winget source
 
-- **WHEN** 精确 `winget list` 在读取本地已安装视图前因打开配置源失败而退出
-- **THEN** 系统改读本机 ARP，优先匹配 winget 写入的精确 `WinGetPackageIdentifier`，普通 MSI/EXE 没有该值时按清单 `ProductCode` 或 `AppsAndFeaturesEntries` 的精确显示身份关联；MSIX/AppX 按清单 `PackageFamilyName` 查询本机安装记录并重新分类
-- **AND** 不得通过添加或删除 `--source` 参数假定可绕过源初始化
-- **AND** 本地身份元数据不可读、不完整或没有任何精确身份可用时不得推断为未安装
+- **WHEN** B 端无网、源不可访问或已移除全部联网 source
+- **THEN** 无更新的本地记录包仍正常跳过
+- **AND** 不产生 winget list、源初始化、ARP 或 AppX 探测错误
 
-#### Scenario: 查询结果不明确
+### Requirement: 版本变化进入正常安装更新
 
-- **WHEN** scope 查询与本地目录降级均超时或失败、双 scope 命中或同一 scope 返回多条记录
-- **THEN** 系统记录 attention-required 且不得自动卸载或宣称同步完成
+本地无记录或清单 `PackageVersion` 与记录不同的包 SHALL 走正常 user-first 安装与既有 machine 重试逻辑；成功后更新本地版本记录。
 
-### Requirement: 健康已装包迁移必须逐包确认
+#### Scenario: 无本地记录
 
-交互式 apply 发现健康已装包与目标 scope 不一致时，SHALL 展示旧/新 scope 和配置可能丢失的警告，并逐包询问，默认答案 MUST 为拒绝。
+- **WHEN** 清单包没有 PakageSync 本地应用记录
+- **THEN** 系统执行正常安装，不通过额外探测决定是否安装
 
-#### Scenario: 用户确认迁移
+#### Scenario: 版本变化
 
-- **WHEN** 用户在提示中明确确认 machine→user 或 user→machine 迁移
-- **THEN** 系统按旧 scope 精确卸载，成功后再安装并验证目标 scope
+- **WHEN** 清单版本与本地记录不同
+- **THEN** 系统执行正常安装或更新并在成功后写入新版本
 
-#### Scenario: 无网时按本地产品码卸载传统 ARP 包
-- **WHEN** 用户已确认迁移且旧 scope 的唯一 ARP 记录带有匹配包 ID 的产品码
-- **THEN** 系统使用该 scope 的产品码执行 `winget uninstall --product-code`，不得依赖 `--id` 的在线软件源解析
-- **AND** 没有产品码时才保留精确 `--id` 卸载路径
+#### Scenario: 同版本安装器变化
 
-#### Scenario: 用户拒绝迁移
+- **WHEN** 包 ID 与版本未变但安装器 SHA256 或实际安装视图变化
+- **THEN** 系统忽略该差异，不重装、不迁移 scope
 
-- **WHEN** 用户直接回车或回答拒绝
-- **THEN** 旧包保持不变且不安装目标 scope
-- **AND** 记录 `scope-migration-declined` 且不推进 winget `lastApplied`
+### Requirement: 本地记录边界明确且可人工恢复
 
-#### Scenario: 卸载失败
+系统 MUST NOT 宣称能发现手动卸载、外部升级或 scope 漂移。需要重装同版本包时，运维 SHALL 删除对应本地记录或发布版本变化。
 
-- **WHEN** 用户已确认但旧 scope 卸载失败或结果无法确认
-- **THEN** 系统不得安装目标 scope
-- **AND** 记录卸载失败且不推进 winget `lastApplied`
+#### Scenario: 手动卸载同版本包
 
-#### Scenario: 新安装失败
-
-- **WHEN** 旧 scope 已成功卸载而目标 scope 安装失败
-- **THEN** 报告明确说明旧包已卸载且新包安装失败
-- **AND** 不写入成功 state 或推进 winget `lastApplied`
-
-### Requirement: 无人值守迁移延迟且不推进完成状态
-
-非交互 apply 发现需确认的迁移时 SHALL 保留旧包并记录 deferred；该类别 MUST NOT 推进 `lastApplied`，其他类别继续按自身结果处理。
-
-#### Scenario: 计划任务发现 scope 不一致
-
-- **WHEN** packages 计划任务发现健康 machine 包需要迁移到 user
-- **THEN** 不询问、不卸载、不安装新 scope
-- **AND** 记录待手动确认且保持 winget `lastApplied` 不变
+- **WHEN** 包被外部卸载但本地版本记录仍匹配
+- **THEN** PakageSync 继续忽略该包
+- **AND** 运维可删除该记录使下一轮进入正常安装
 
 #### Scenario: WhatIf 预演
 
-- **WHEN** 以 WhatIf 检测到已装 scope 与目标 scope 不一致
-- **THEN** 报告预计迁移操作但不提示、不卸载、不安装
+- **WHEN** 用户执行 WhatIf
+- **THEN** 系统仅比较清单版本与本地记录并报告 recorded、update-available 或 not-recorded
+- **AND** 不执行 winget、ARP、AppX、卸载或 sudo
 
-### Requirement: 健康迁移与残破状态清理分离
+### Requirement: portable 残破清理不引入健康状态探测
 
-系统 MUST NOT 在无适用安装器或未留下残破状态时执行预防性卸载；无健康已装包的 portable 部分失败可采用 best-effort 清理，且清理失败不得阻断已获准的 machine 重试。
+系统 MUST NOT 在无适用安装器或未留下残破状态时执行预防性卸载；portable 部分失败可采用既有 best-effort 清理，且清理失败不得阻断已获准的 machine 重试。
 
 #### Scenario: Scope 不匹配但无残破安装
 
-- **WHEN** user 安装返回无适用安装器且没有健康已装包或部分状态
-- **THEN** 系统直接进行符合条件的 machine 重试且不执行卸载清理
+- **WHEN** user 安装返回无适用安装器
+- **THEN** 系统直接进行符合条件的 machine 重试且不执行卸载清理或健康已装包查询
 
-#### Scenario: 健康旧包需要换 scope
+### Requirement: 安装决策和本地跳过可观测
 
-- **WHEN** machine 重试前发现健康的 user 已装包
-- **THEN** 系统必须先取得迁移确认，不得把该包当作残破状态自动清理
-
-### Requirement: Scope 决策和迁移结果可观测
-
-报告与日志 SHALL 记录已装 scope、目标 scope、各次安装与卸载的 scope 和退出码，以及 confirmed、declined、deferred、ambiguous、failed 或 completed 的迁移结果。
+报告与日志 SHALL 记录各次安装 scope 和退出码，以及基于本地版本记录的 skipped 条目；成功记录中的 SHA256 与 scope 仅作诊断，不参与后续跳过。
 
 #### Scenario: 提升成功报告
 
 - **WHEN** user 首次安装失败后 machine 重试成功
 - **THEN** 成功条目包含实际 machine scope、提升标记及两次安装退出码
 
-#### Scenario: 迁移延迟报告
+#### Scenario: 本地版本跳过报告
 
-- **WHEN** 非交互轮次延迟一个 scope 迁移并继续处理其他包
-- **THEN** 日志和报告可定位该包、旧/新 scope、延迟原因及未推进的完成状态
+- **WHEN** 包因本地版本匹配被跳过
+- **THEN** skipped 条目包含包 ID、版本和 state-match 原因，且不要求 SHA256 字段

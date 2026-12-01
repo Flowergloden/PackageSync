@@ -45,8 +45,9 @@
         (the actual installed scope, user|machine); when omitted the record
         carries NO scope key at all, so OLD records (pre-scope) written by
         earlier tool versions keep parsing unchanged (winget-user-first-
-        scope-migration). The scope is DIAGNOSTIC ONLY - every apply round
-        re-derives the installed scope via the live two-probe query. Does NOT
+        scope-migration). The scope is DIAGNOSTIC ONLY. Package id and version
+        are the local application manifest used by later apply rounds; live
+        installation state and installer hashes are not revalidated. Does NOT
         touch lastApplied - only Set-OSyncLastApplied stamps a generation.
     Set-OSyncLastApplied -Category -ExportedAtUtc
         Stamps lastApplied.<category> after a successful apply run
@@ -457,7 +458,7 @@ function Add-OSyncStateRecord {
         # OPTIONAL actual installed scope (winget regular packages only;
         # user|machine). Absent/empty -> the record carries NO scope key, so
         # old records written before this field keep parsing unchanged. The
-        # value is diagnostic only - live queries stay authoritative.
+        # value is diagnostic only; package id and version drive local skips.
         [Parameter(Mandatory = $false)]
         [AllowNull()]
         [AllowEmptyString()]

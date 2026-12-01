@@ -630,7 +630,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         }
     }
 
-    It 'skips install when the state record matches and winget still reports the package installed' {
+    It 'skips install from the local version record without resolving or querying winget' {
         $work = Join-Path $TestDrive 'work-skip'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-skip'
@@ -645,12 +645,12 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         $report.ok.Count | Should -Be 0
         $report.satisfied.Count | Should -Be 0
         $report.failed.Count | Should -Be 0
-        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
-        Should -Invoke Invoke-OSyncWingetInstall -Times 2 -Scope It -ParameterFilter { $Arguments[0] -eq 'list' }
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        Should -Invoke Resolve-OSyncWingetExePath -Times 0 -Scope It
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'skips reinstall through the offline local catalog when the ARP entry has no winget ID' {
+    It 'skips reinstall without using the offline local ARP catalog' {
         $work = Join-Path $TestDrive 'work-offline-skip'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-offline-skip'
@@ -670,12 +670,12 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         $report.status | Should -Be 'ok'
         $report.skipped.Count | Should -Be 1
         $report.ok.Count | Should -Be 0
-        Should -Invoke Get-OSyncWingetLocalCatalogScopes -Times 1 -Scope It
-        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
+        Should -Invoke Get-OSyncWingetLocalCatalogScopes -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'defers instead of reinstalling when neither winget nor the local catalog can identify the package' {
+    It 'ignores local catalog ambiguity when the local version record matches' {
         $work = Join-Path $TestDrive 'work-offline-unknown'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-offline-unknown'
@@ -692,15 +692,15 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
 
         $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir) -NonInteractive
 
-        $report.status | Should -Be 'deferred'
-        $report.skipped.Count | Should -Be 0
-        $report.migrations.Count | Should -Be 1
-        $report.migrations[0].InstalledScope | Should -Be 'unknown'
-        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
+        $report.status | Should -Be 'ok'
+        $report.skipped.Count | Should -Be 1
+        $report.migrations.Count | Should -Be 0
+        Should -Invoke Get-OSyncWingetLocalCatalogScopes -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'reinstalls when the state record matches but winget reports the package uninstalled' {
+    It 'does not revalidate or reinstall a matching local version when winget would report uninstalled' {
         $work = Join-Path $TestDrive 'work-uninstalled'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-uninstalled'
@@ -714,15 +714,13 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
 
         $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir)
 
-        $report.skipped.Count | Should -Be 0
-        $report.ok.Count | Should -Be 1
-        $report.ok[0].Id | Should -Be '7zip.7zip'
-        Should -Invoke Invoke-OSyncWingetInstall -Times 2 -Scope It -ParameterFilter { $Arguments[0] -eq 'list' }
-        Should -Invoke Invoke-OSyncWingetInstall -Times 1 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
-        Should -Invoke Start-OSyncHttpServer -Times 1 -Scope It
+        $report.skipped.Count | Should -Be 1
+        $report.ok.Count | Should -Be 0
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'installs normally when the recorded sha256 differs' {
+    It 'skips when the version matches even if the recorded sha256 differs' {
         $work = Join-Path $TestDrive 'work-shadiff'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-shadiff'
@@ -731,9 +729,10 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
 
         $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir)
 
-        $report.skipped.Count | Should -Be 0
-        $report.ok.Count | Should -Be 1
-        Should -Invoke Invoke-OSyncWingetInstall -Times 1 -Scope It
+        $report.skipped.Count | Should -Be 1
+        $report.ok.Count | Should -Be 0
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
     It 'installs normally when the recorded version differs' {
@@ -1662,7 +1661,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
     }
 }
 
-Describe 'WingetApply: live scope detection + per-package migration confirmation' {
+Describe 'WingetApply: scope retry without live installation probes' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
@@ -1674,21 +1673,17 @@ Describe 'WingetApply: live scope detection + per-package migration confirmation
         . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
 
         $script:fixtureDir = Join-Path $PSScriptRoot 'fixtures\winget\7zip.7zip'
-
-        $script:Det = { param([string]$Status) return [pscustomobject]@{ Id = 'x'; Status = $Status; User = 'u'; Machine = 'm' } }
-
         $script:NewWork = {
-            param([string]$Root, [string]$Id = 'mig.Pkg')
-            $pkgDir = Join-Path $Root ('winget\{0}' -f $Id)
+            param([string]$Root)
+            $pkgDir = Join-Path $Root 'winget\retry.Pkg'
             New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
             Copy-Item -LiteralPath (Join-Path $script:fixtureDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') -Destination $pkgDir
             [System.IO.File]::WriteAllBytes((Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.msi'), [byte[]]@(1))
             ConvertTo-OSyncWingetYamlContent -YamlPath (Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') `
-                -IdDir $pkgDir -Id $Id -HttpBind '127.0.0.1' -HttpPort 8788 | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $Root 'winget\packages.txt'), "$Id@26.02`r`n",
+                -IdDir $pkgDir -Id 'retry.Pkg' -HttpBind '127.0.0.1' -HttpPort 8788 | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $Root 'winget\packages.txt'), "retry.Pkg@26.02`r`n",
                 (New-Object System.Text.UTF8Encoding($true)))
         }
-
         $script:NewConfig = {
             param([string]$StateDir)
             return [pscustomobject]@{ role = 'B'; stateDir = $StateDir; httpPort = 8788;
@@ -1698,21 +1693,8 @@ Describe 'WingetApply: live scope detection + per-package migration confirmation
         Mock Resolve-OSyncWingetExePath { return 'C:\fake\winget.exe' }
         Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
         Mock Stop-OSyncHttpServer { }
-        Mock Test-OSyncProcessElevated { return $true }
-        Mock Get-OSyncWingetInstalledScope {
-            $idx = [Math]::Min($script:detectCalls, $script:detectQueue.Count - 1)
-            $script:detectCalls++
-            return $script:detectQueue[$idx]
-        }
-        Mock Request-OSyncWingetMigrationConsent {
-            $script:promptCount++
-            return [bool]$script:consentAnswer
-        }
         Mock Invoke-OSyncWingetInstall {
             $script:calls += ,@($Arguments)
-            if ($Arguments[0] -eq 'uninstall') {
-                return [pscustomobject]@{ ExitCode = $script:uninstallExit; TimedOut = $false; Output = 'mocked uninstall' }
-            }
             if ($script:installQueue.Count -gt 0) {
                 $code = $script:installQueue[0]
                 $script:installQueue = @($script:installQueue | Select-Object -Skip 1)
@@ -1724,265 +1706,40 @@ Describe 'WingetApply: live scope detection + per-package migration confirmation
 
     BeforeEach {
         $script:calls = @()
-        $script:detectQueue = @()
-        $script:detectCalls = 0
         $script:installQueue = @()
-        $script:uninstallExit = 0
-        $script:consentAnswer = $false
-        $script:promptCount = 0
     }
 
-    Context 'Resolve-OSyncWingetMigrationDecision (pure)' {
-        It 'maps every status/consent/non-interactive combination' {
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'machine' -Consent:$true | Should -Be 'confirmed'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'machine' -Consent:$false | Should -Be 'declined'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'machine' -NonInteractive | Should -Be 'deferred'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'user' -Consent:$true | Should -Be 'confirmed'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'both' -Consent:$true | Should -Be 'ambiguous'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'multiple' | Should -Be 'ambiguous'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'unknown' -NonInteractive | Should -Be 'ambiguous'
-            Resolve-OSyncWingetMigrationDecision -InstalledStatus 'not-installed' | Should -Be 'confirmed'
-        }
-    }
+    It 'retries an unrecorded package at machine scope without list, ARP, migration or uninstall probes' {
+        $work = Join-Path $TestDrive 'retry-machine'
+        & $script:NewWork $work
+        $script:installQueue = @(-2147024891, 0)
+        Mock Test-OSyncProcessElevated { return $true }
 
-    Context 'Get-OSyncWingetMigrationPromptText (pure)' {
-        It 'names the package, both scopes and the no-backup warning' {
-            $text = Get-OSyncWingetMigrationPromptText -Id 'pkg.a' -InstalledScope 'machine' -TargetScope 'user'
-            $text | Should -BeLike '*pkg.a*'
-            $text | Should -BeLike '*machine*'
-            $text | Should -BeLike '*user*'
-            $text | Should -BeLike '*LOSE*'
-            $text | Should -BeLike '*no backup*'
-            $text | Should -BeLike '*[y/N]*'
-        }
-    }
-
-    It 'machine -> user: CONFIRMED migrates exactly (uninstall machine, verify, install user, re-verify) and writes state' {
-        $work = Join-Path $TestDrive 'mig-confirm'
-        & $script:NewWork $work 'mig.Pkg'
-        $stateDir = Join-Path $TestDrive 'mig-confirm-state'
-        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'not-installed'), (& $script:Det 'user'))
-        $script:consentAnswer = $true
-        $script:installQueue = @(0)
-
-        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir)
-
-        $uninstall = @($script:calls | Where-Object { $_[0] -eq 'uninstall' })
-        $uninstall.Count | Should -Be 1
-        $uninstall[0] | Should -Contain '--exact'
-        $uninstall[0] | Should -Contain 'machine'
-        $install = @($script:calls | Where-Object { $_[0] -eq 'install' })
-        $install.Count | Should -Be 1
-        $install[0] | Should -Contain 'user'
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'retry-machine-state'))
 
         $report.status | Should -Be 'ok'
-        $report.migrations.Count | Should -Be 1
-        $report.migrations[0].ScopeMigration | Should -Be 'completed'
-        $report.migrations[0].InstalledScope | Should -Be 'machine'
-        $report.migrations[0].TargetScope | Should -Be 'user'
         $report.ok.Count | Should -Be 1
-        $report.ok[0].ScopeMigration | Should -Be 'completed'
-
-        $state = Get-OSyncState -Category winget -StateDir $stateDir
-        $state.winget['mig.Pkg'].version | Should -Be '26.02'
+        $report.ok[0].Scope | Should -Be 'machine'
+        $report.migrations.Count | Should -Be 0
+        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 2
+        @($script:calls | Where-Object { $_[0] -in @('list', 'uninstall') }).Count | Should -Be 0
     }
 
-    It 'machine -> user: confirmed offline migration uninstalls by the exact scoped ARP product code' {
-        $work = Join-Path $TestDrive 'mig-offline-product-code'
-        & $script:NewWork $work 'mig.Pkg'
-        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'not-installed'), (& $script:Det 'user'))
-        $script:consentAnswer = $true
-        $script:installQueue = @(0)
-        Mock Get-OSyncWingetInstalledProductCode { return '{11111111-2222-3333-4444-555555555555}' }
-
-        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-offline-product-code-state'))
-
-        $uninstall = @($script:calls | Where-Object { $_[0] -eq 'uninstall' })
-        $uninstall.Count | Should -Be 1
-        $uninstall[0] | Should -Contain '--product-code'
-        $uninstall[0] | Should -Contain '{11111111-2222-3333-4444-555555555555}'
-        $uninstall[0] | Should -Contain 'machine'
-        $uninstall[0] | Should -Not -Contain '--id'
-        $uninstall[0] | Should -Not -Contain '--exact'
-        $report.migrations[0].ScopeMigration | Should -Be 'completed'
-        Should -Invoke Get-OSyncWingetInstalledProductCode -Times 1 -Scope It -ParameterFilter {
-            $PackageId -eq 'mig.Pkg' -and $Scope -eq 'machine'
-        }
-    }
-
-    It 'machine -> user: EMPTY input declines by default - no uninstall, no install, status deferred, server never started' {
-        $work = Join-Path $TestDrive 'mig-decline'
-        & $script:NewWork $work 'mig.Pkg'
-        $script:detectQueue = @((& $script:Det 'machine'))
-        $script:consentAnswer = $false
-
-        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-decline-state'))
-
-        @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
-        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 0
-        $report.status | Should -Be 'deferred'
-        $report.migrations[0].ScopeMigration | Should -Be 'declined'
-        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
-    }
-
-    It 'machine -> user: NON-INTERACTIVE defers without prompting' {
-        $work = Join-Path $TestDrive 'mig-ni'
-        & $script:NewWork $work 'mig.Pkg'
-        $script:detectQueue = @((& $script:Det 'machine'))
-
-        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-ni-state')) -NonInteractive
-
-        $script:promptCount | Should -Be 0
-        @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
-        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 0
-        $report.status | Should -Be 'deferred'
-        $report.migrations[0].ScopeMigration | Should -Be 'deferred'
-    }
-
-    It 'migration stops BEFORE any install when the uninstall fails; the failure surfaces' {
-        $work = Join-Path $TestDrive 'mig-unfail'
-        & $script:NewWork $work 'mig.Pkg'
-        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'machine'))
-        $script:consentAnswer = $true
-        $script:uninstallExit = 1
-
-        { Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-unfail-state')) } |
-            Should -Throw -ExpectedMessage '*mig.Pkg*'
-
-        @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 1
-        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 0
-    }
-
-    It 'migration stops BEFORE any install when the post-uninstall query still reports the old scope' {
-        $work = Join-Path $TestDrive 'mig-still'
-        & $script:NewWork $work 'mig.Pkg'
-        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'machine'))
-        $script:consentAnswer = $true
-        $script:uninstallExit = 0
-
-        { Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-still-state')) } |
-            Should -Throw -ExpectedMessage '*mig.Pkg*'
-
-        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 0
-    }
-
-    It 'migration reports the intermediate state and writes NO success state when the new install fails' {
-        $work = Join-Path $TestDrive 'mig-newfail'
-        & $script:NewWork $work 'mig.Pkg'
-        $stateDir = Join-Path $TestDrive 'mig-newfail-state'
-        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'not-installed'), (& $script:Det 'not-installed'))
-        $script:consentAnswer = $true
-        $script:uninstallExit = 0
-        $script:installQueue = @(1)
-
-        { Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir) } |
-            Should -Throw -ExpectedMessage '*mig.Pkg*'
-
-        # Uninstall ran, install attempted, but no success state was written.
-        @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 1
-        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 1
-        $state = Get-OSyncState -Category winget -StateDir $stateDir
-        $state.winget.Contains('mig.Pkg') | Should -BeFalse
-    }
-
-    It 'both/multiple/unknown detection NEVER uninstalls and reports ambiguous' {
-        foreach ($status in @('both', 'multiple', 'unknown')) {
-            $work = Join-Path $TestDrive ('mig-amb-' + $status)
-            & $script:NewWork $work 'mig.Pkg'
-            $script:detectQueue = @((& $script:Det $status))
-            $script:consentAnswer = $true
-
-            $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive ('mig-amb-state-' + $status)))
-
-            @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
-            @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 0
-            $report.status | Should -Be 'deferred'
-            $report.migrations[0].ScopeMigration | Should -Be 'ambiguous'
-
-            $script:calls = @()
-            $script:detectCalls = 0
-        }
-    }
-
-    It 'NON-INTERACTIVE mixed round: machine package defers WITHOUT prompt/uninstall while other packages still install' {
-        $work = Join-Path $TestDrive 'mig-ni-mixed'
-        & $script:NewWork $work 'mig.Pkg'
-        & $script:NewWork $work 'other.Pkg'
-        # NewWork writes a single-entry packages.txt - list BOTH packages.
-        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "mig.Pkg@26.02`r`nother.Pkg@26.02`r`n",
-            (New-Object System.Text.UTF8Encoding($true)))
-        $script:detectQueue = @((& $script:Det 'machine'), (& $script:Det 'not-installed'))
-        $script:installQueue = @(0)
-
-        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-ni-mixed-state')) -NonInteractive
-
-        $script:promptCount | Should -Be 0
-        @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
-        $install = @($script:calls | Where-Object { $_[0] -eq 'install' })
-        $install.Count | Should -Be 1
-        ($install[0] -join ' ') | Should -BeLike '*other.Pkg*'
-
-        $report.status | Should -Be 'deferred'
-        $report.migrations[0].Id | Should -Be 'mig.Pkg'
-        $report.migrations[0].ScopeMigration | Should -Be 'deferred'
-        $report.migrations[0].InstalledScope | Should -Be 'machine'
-        $report.migrations[0].TargetScope | Should -Be 'user'
-        $report.migrations[0].UninstallAttempt | Should -BeNullOrEmpty
-        $report.ok.Count | Should -Be 1
-        $report.ok[0].Id | Should -Be 'other.Pkg'
-    }
-
-    It 'records an actionable failure (no sudo, round continues) when a non-interactive non-elevated process hits the machine retry' {
-        $work = Join-Path $TestDrive 'mig-executor-refused'
-        & $script:NewWork $work 'mig.Pkg'
-        $script:detectQueue = @((& $script:Det 'not-installed'))
+    It 'keeps the non-interactive elevation refusal actionable without probing installed state' {
+        $work = Join-Path $TestDrive 'retry-refused'
+        & $script:NewWork $work
         $script:installQueue = @(-2147024891)
-        # Not elevated + non-interactive: the elevation executor MUST refuse.
-        # (Defined inside the It, the mock is scoped to this test.)
         Mock Test-OSyncProcessElevated { return $false }
 
         $err = $null
         try {
-            Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'mig-executor-refused-state')) -NonInteractive | Out-Null
+            Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig (Join-Path $TestDrive 'retry-refused-state')) -NonInteractive | Out-Null
         }
         catch { $err = $_.Exception.Message }
 
-        $err | Should -Not -BeNullOrEmpty
-        $err | Should -BeLike '*mig.Pkg*'
-        # Only the user attempt ran; the executor was never given a winget call.
-        $install = @($script:calls | Where-Object { $_[0] -eq 'install' })
-        $install.Count | Should -Be 1
-        @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
-    }
-
-    It 'a healthy user package blocks the machine escalation behind a migration confirm (never best-effort cleaned)' {
-        $work = Join-Path $TestDrive 'mig-healthy-user'
-        & $script:NewWork $work 'mig.Pkg'
-        $stateDir = Join-Path $TestDrive 'mig-healthy-user-state'
-        # pass-1 detection: healthy user install; user attempt then fails.
-        $script:detectQueue = @((& $script:Det 'user'), (& $script:Det 'not-installed'), (& $script:Det 'machine'))
-        $script:consentAnswer = $true
-        $script:installQueue = @(-2147024891, 0)
-
-        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir)
-
-        # Exactly ONE uninstall, and it is the migration's own exact-scope
-        # uninstall (best-effort cleanup would lack --exact/--scope).
-        $uninstall = @($script:calls | Where-Object { $_[0] -eq 'uninstall' })
-        $uninstall.Count | Should -Be 1
-        $uninstall[0] | Should -Contain '--exact'
-        $uninstall[0] | Should -Contain 'user'
-        $install = @($script:calls | Where-Object { $_[0] -eq 'install' })
-        $install.Count | Should -Be 2
-        $install[0] | Should -Contain 'user'
-        $install[1] | Should -Contain 'machine'
-
-        $report.migrations[0].ScopeMigration | Should -Be 'completed'
-        $report.migrations[0].InstalledScope | Should -Be 'user'
-        $report.migrations[0].TargetScope | Should -Be 'machine'
-        $report.ok[0].Scope | Should -Be 'machine'
-        $state = Get-OSyncState -Category winget -StateDir $stateDir
-        $state.winget['mig.Pkg'].version | Should -Be '26.02'
+        $err | Should -BeLike '*retry.Pkg*'
+        @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 1
+        @($script:calls | Where-Object { $_[0] -in @('list', 'uninstall') }).Count | Should -Be 0
     }
 }
 Describe 'WingetApply: user-first escalation end-to-end (real executor path + fake winget .cmd)' {

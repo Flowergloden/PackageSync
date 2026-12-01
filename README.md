@@ -156,7 +156,7 @@ Microsoft.PowerToys
 - 只有**本轮导出成功**的 Id 才会写进交付清单 `winget\packages.txt`；失败的包仅记入导出报告 `failed` 数组，不中断其他包，也不进 B 端安装清单。
 - **A 端 user-first**：普通包下载固定先以 `--scope user` 执行；仅当 winget 返回“找不到适用的安装程序”且该包清单未声明 `Scope: user`、非 MSIX/AppX 时，清空首次部分目录后以 `--scope machine` 重试一次；首次成功不再发起 machine 尝试。下载命令固定指定 `--source winget`，避免误走 Microsoft Store 源；runtime（Python/Node）载荷固定 machine scope（见 3.2 引导说明）。导出报告 `ok`/`reused` 条目记录实际 `Scope` 与 `ScopeAttempts`（形如 `user->machine`），失败条目同样保留 `ScopeAttempts`。
 - 旧配置中的 `winget.scope` 键已被移除但仍被容忍（保留该键的配置可正常解析），普通包不再从配置读取首选 scope。
-- **B 端 user-first 与 scope 迁移**：B 端普通包安装固定先 `--scope user`；仅命中明确 scope 错误白名单（无适用安装程序 `0x8A150010`、访问拒绝 `0x80070005`；portable 另加 `0x8A150052`/`0x8A150054`/`0x8A150057`）时经统一提升执行器以 machine 重试一次（已提升直跑、交互未提升走 `sudo --inline`、非交互未提升拒绝）；清单声明 `Scope: user` 或 MSIX/AppX 的包禁止提升。已装 scope 与目标不一致时进入逐包确认迁移（见 5.9），portable 残破清理只在 052/054/057 且无健康已装包时执行一次。
+- **B 端 user-first**：B 端普通包安装固定先 `--scope user`；仅命中明确 scope 错误白名单（无适用安装程序 `0x8A150010`、访问拒绝 `0x80070005`；portable 另加 `0x8A150052`/`0x8A150054`/`0x8A150057`）时经统一提升执行器以 machine 重试一次（已提升直跑、交互未提升走 `sudo --inline`、非交互未提升拒绝）；清单声明 `Scope: user` 或 MSIX/AppX 的包禁止提升。portable 残破清理只在 052/054/057 时执行一次，不为 scope 适配额外探测或迁移已记录包。
 - winget 下载遇到瞬时下载/依赖下载/服务不可用/零字节载荷错误时，按与通用 HTTP 下载一致的策略最多尝试 3 次（首次 + 5 秒、15 秒退避重试）；版本不存在、无适用安装器等确定性错误不重试。
 - **钉版条目启用增量导出（P1）**：钉版版本与上一版已发布载荷一致时直接复用落盘区现有文件、跳过 `winget download`（判定条件见 5.8）；未钉版条目每轮仍全量下载。
 - 换版本：本机升级后下次导出自动刷新这一行；本机未安装的包可手动修改钉版。已安装包的手动钉版会在导出前同步为本机版本（见 4.0.1）。
@@ -259,7 +259,7 @@ pip 清单（4.2）之外的**私有 wheel 通道**：把运维人员预先备�
 ### 5.2 手动运行：-WhatIf 与 -Category
 
 ```powershell
-# 预演：零变更——只读 index/state 并查询 winget 实际安装状态，输出每类"将安装/更新"差异报告；不起服务、不复制、不改任何文件
+# 预演：零变更——只读 index/state 与清单版本，输出每类"将安装/更新"差异报告；不查询 winget、不起服务、不复制、不改任何文件
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Invoke-OfflineApply.ps1 -WhatIf
 
 # 只跑某类（-Category 取值：winget,pip,npm,dotfiles，逗号分隔）
@@ -336,20 +336,15 @@ winget delta 仅从现在 repo 复制新增/变化文件及当前 `files.json`�
 
 **校验与保留策略不变的安全边界**：新 work 写入 `.verified` 前仍逐文件执行全量 bytes/SHA256 复核；任一变化文件损坏会删除新代且不推进该类 `lastApplied`。清理除保留最新两代外，还保护 system/user state 中各类 `lastApplied` 引用的已验证基线。首次 bootstrap 与 runtime 漂移 self-heal 的独立工作副本仍走原有全量路径，不在本轮 delta 优化范围内。
 
-**B 端包级安装跳过（P2，state + 实际安装状态匹配）**：安装循环前，比较工作副本 YAML 的 `PackageVersion` + 首个 `InstallerSha256` 与 `system-state.json` 的 `winget[<Id>]` 记录；两者一致时，本轮新增的**实时 scope 双探测**（`winget list --id <Id> --exact --scope user|machine` 两次精确查询）确认包仍已装且 scope 与目标一致，确认后才跳过 `winget install`（记入 apply 报告 `skipped` 数组；全部命中时连本地 HTTP 服务都不启动）。类别级同代/内容等价跳过同样先跑实时 scope 检测：缺失、scope 漂移、双 scope、多实例或查询未知都会使对应跳过失效（见 5.9）。
+**B 端包级安装跳过（P2，独立本地版本记录）**：安装循环只比较工作副本 YAML 的 `PackageVersion` 与 `system-state.json` 的 `winget[<Id>].version`。包 ID 和版本一致即记入 `skipped` 并跳过安装，不比较 `InstallerSha256`，不调用 `winget list`，也不读取 ARP 或 AppX。版本不同或没有本地记录时才走正常 user-first 安装/更新；全部命中时不解析 winget、不执行 `winget --version`，也不启动本地 HTTP 服务。类别级同代、内容等价和整轮快速 NO-OP 同样不做额外安装状态验证，因此无更新时不会为了探测而访问 winget 源或拉取安装器。
 
-### 5.9 winget scope 迁移（交互确认，默认拒绝）
+### 5.9 本地记录边界与更新语义
 
-user-first 策略下，已安装包的实际 scope 与目标 scope（普通包 = user）不一致时不会静默重装，而是走确认迁移：
-
-- **检测优先**：每轮 apply 对清单内每个包先执行两次精确 `winget list --scope` 查询（单轮缓存；退出码与精确 ID 行数判定，不依赖“找不到”的本地化文本；未安装返回码 `0x8A150014`）。普通 `list` 即使不传 `--source` 也会先打开配置源；若无网导致该步骤失败，自动改读本机 ARP（HKCU=user、HKLM=machine）：优先匹配 winget 写入的精确 `WinGetPackageIdentifier`，普通 MSI/EXE 没有该值时改按清单 `ProductCode` 或 `AppsAndFeaturesEntries` 的精确显示身份关联；MSIX/AppX 按清单 `PackageFamilyName` 查询当前用户安装记录，全程不访问或修改源配置。结果分 user / machine / not-installed / both / multiple / unknown；本地身份元数据不可读、不完整或没有任何精确身份可用时仍为 unknown，绝不把空扫描结果当作未安装，检测结果带 `LocalCatalogFallback/LocalCatalogError` 诊断字段。
-- **逐包确认，默认拒绝**：machine→user（或健康 user 包需提升到 machine）逐包提示，列出包 ID、旧/新 scope 与**“应用配置和用户数据可能丢失，不做备份或迁移”**警告；直接回车或任何非明确肯定输入均视为拒绝（`declined`），旧包保持不变。
-- **确认后的事务**：仅对单实例旧 scope 精确卸载（machine 卸载经提升执行器）。传统 ARP 包优先按该 scope 的产品码执行 `winget uninstall --product-code <代码> --scope <旧scope>`，避免无网时 `--id` 触发软件源解析；无产品码时保留 `--id <Id> --exact --scope <旧scope>` 路径。卸载成功且复查为未安装后才安装目标 scope，再双侧复查；三者齐备才写成功 state。卸载失败或复查仍见旧 scope → 不安装目标；新装失败 → 报告明确「旧包已卸载、新包安装失败」的中间态、不写成功 state，下一轮按未安装重装目标 scope。
-- **无人值守 deferred**：计划任务（`-NonInteractive`）不提示、不卸载、不安装，记录 `deferred`，其他包照常处理；winget 类别 `lastApplied` 不推进，下轮再候手动确认。双 scope、多实例或检测 unknown 一律 `ambiguous`，永不自动卸载。整轮 `outcome=deferred`，入口退出码非零以便计划任务标记可见，但属 attention 语义而非安装硬错误（真正安装/卸载失败仍走 `failed` 聚合）。
-- **手动重试**：deferred 之后，下一次计划任务轮次会因 winget `lastApplied` 未盖章而自动重检；也可以在目标管理员用户的交互式会话手动运行 `Invoke-OfflineApply.ps1`，逐包确认迁移。已符合目标 scope 的包由实时检测 + state-match 跳过，不会重复安装；被拒绝的包会继续等待下一次确认。
-- **报告字段**：普通包条目带 `Scope`、`ScopeEscalated`、`ScopeAttempts`（每次尝试的 scope 与退出码）；迁移条目带 `InstalledScope`、`TargetScope`、`ScopeMigration`（confirmed/declined/deferred/ambiguous/completed/failed）与 `UninstallAttempt`；包级 state 记录新增可选 `scope`（仅诊断，旧记录无此字段照常解析）。
-
-B 上**手动卸载**后，state 记录无需手工清理：下一次 apply 会发现包已不存在并重装；presence 查询失败或超时同样回退为安装，不会仅凭旧 state 记录跳过。
+- **记录即权威**：`system-state.json` 的 winget 包记录是 PakageSync 独立维护的本地应用清单。只有成功安装或满足成功退出码的包才写入；记录中的 `sha256` 和 `scope` 仅作历史诊断，不参与后续跳过判断。
+- **正常更新**：仓库清单中的 `PackageVersion` 与本地记录不同，或包尚无记录时，按现有 user-first、machine 白名单重试和提升边界执行安装，成功后更新本地版本记录。
+- **无更新忽略**：同 ID、同版本即忽略，即使安装器 SHA、实际 scope 或 winget/ARP/AppX 视图发生变化也不触发重装。手改本机软件、外部升级或 scope 漂移不由 PakageSync 自动纠正。
+- **手动卸载不会自动发现**：若需要重新安装同版本包，先删除 `system-state.json` 中对应的 `winget[<Id>]` 记录，或发布一个版本变化的清单；不要依赖 `winget list` 或注册表探测。
+- **预演一致**：`-WhatIf` 也只读取仓库 YAML 与本地版本记录，报告 `recorded` / `update-available` / `not-recorded`，不会调用 winget、ARP、AppX、卸载或 sudo。
 
 ## 六、已知限制
 
@@ -383,4 +378,4 @@ B 上**手动卸载**后，state 记录无需手工清理：下一次 apply 会�
 24. **L24. 局部 npm 包以 `--ignore-scripts` 发布**：publish 不运行任何生命周期脚本，需自行包含预构建产物；package.json 的 `"private": true` 会被 npm 拒绝（EPRIVATE），发布前需移除（见 4.6）。
 25. **L25. 纯局部包部署仍需 npm 主清单非空**：`manifests\npm-packages.txt` 为空时导出直接报错（现有契约不变）——只用 `paths.npmLocalDirs` 的部署也须至少保留一条主清单条目（见 4.6）。
 26. **L26. 依赖清单目录的 range spec 按导出时解析结果冻结进快照**：依赖清单目录（见 4.6）的 `dependencies`/`devDependencies` 中的版本范围（如 `^1.2.3`）在 A 端导出时经 `npm install name@^1.2.3` 解析为 registry 当前最新匹配版本并缓存进 storage 快照。B 端始终消费该冻结快照，因此 B 上 `npm install` 可重现（同一份快照）。但若 A 端在一段时间后重跑导出，可能解析到 npmjs 上的更新版本（范围不变、实际内容变）——这与主清单中 `name@version` 的精确版本行为不同：主清单条目钉版锁定具体版本，而 range spec 按导出时间点解析。需精确控制时把依赖从清单目录移入主清单钉版。新增的 workspace 递归（见 4.6）同样按导出时解析冻结：`workspace:*` 等本地 spec 被跳过（非 registry 可解析），其余 registry 范围的解析结果随快照冻结。
-27. **L27. portable machine→user 降级已由 user-first 策略取代（winget-user-first-scope-migration）**：旧行为「machine 首装失败自动降级 user」已整体反转——普通包现在 **user 首装**，仅在白名单 scope 错误（无适用安装器 `0x8A150010`、访问拒绝 `0x80070005`；portable 加 `0x8A150052`/`0x8A150054`/`0x8A150057`）时经统一提升执行器以 machine 重试一次；portable 残破清理只在 052/054/057 且无健康已装包时执行一次（best-effort，失败不阻断）。健康已装包的 scope 变更必须经 5.9 的逐包确认迁移，绝不自动清理。该条目保留作为历史结论索引。
+27. **L27. portable machine→user 降级已由 user-first 策略取代（winget-user-first-scope-migration）**：旧行为「machine 首装失败自动降级 user」已整体反转——普通包现在 **user 首装**，仅在白名单 scope 错误（无适用安装器 `0x8A150010`、访问拒绝 `0x80070005`；portable 加 `0x8A150052`/`0x8A150054`/`0x8A150057`）时经统一提升执行器以 machine 重试一次；portable 残破清理只在 052/054/057 时执行一次（best-effort，失败不阻断）。常规同步不检测或自动迁移健康已装包的 scope，本地版本记录边界见 5.9。该条目保留作为历史结论索引。

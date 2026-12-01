@@ -26,7 +26,7 @@
     -PackagesTaskPrincipal SYSTEM opts into the SYSTEM service account
     explicitly), AtStartup + every 4 h from 00:00, highest privilege,
     -Category winget,pip,npm -NonInteractive (scheduled-task semantics:
-    never prompts, UAC-dependent paths refuse; scope migrations defer).
+    never prompts and UAC-dependent paths refuse).
     The SYSTEM auto bootstrap self-heal path also lives on this task.
     'PakageSync-Apply-Dotfiles': current user (or -DotfilesUser),
     AtLogon + every 4 h from 02:00, -Category dotfiles (USER-context
