@@ -388,9 +388,10 @@ function Get-OSyncWingetInstalledScope {
 
     The probes deliberately do NOT pass --source. winget nevertheless opens
     configured sources before its local installed catalog; when that makes a
-    probe unreliable, Get-OSyncWingetLocalCatalogScopes reads winget's exact-ID
-    ARP metadata or the manifest's AppX family identity without a remote source.
-    Failure of both paths remains unknown - never an inferred absence.
+    probe unreliable, Get-OSyncWingetLocalCatalogScopes reads exact winget or
+    manifest ARP identities, or the manifest's AppX family identity, without a
+    remote source. Failure of both paths remains unknown - never an inferred
+    absence.
 
     Live queries are authoritative (state 'scope' is diagnostic only).
     -UserQueryResult / -MachineQueryResult are test seams: pass synthetic

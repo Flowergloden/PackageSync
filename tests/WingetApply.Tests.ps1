@@ -582,6 +582,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
 
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.LocalCatalog.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\ManifestParse.ps1')
@@ -646,6 +647,56 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         $report.failed.Count | Should -Be 0
         Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
         Should -Invoke Invoke-OSyncWingetInstall -Times 2 -Scope It -ParameterFilter { $Arguments[0] -eq 'list' }
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
+    }
+
+    It 'skips reinstall through the offline local catalog when the ARP entry has no winget ID' {
+        $work = Join-Path $TestDrive 'work-offline-skip'
+        & $script:NewWorkCopy $work
+        $stateDir = Join-Path $TestDrive 'state-offline-skip'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -StateDir $stateDir | Out-Null
+        Mock Invoke-OSyncWingetInstall {
+            if ($Arguments[0] -eq 'list') {
+                return [pscustomobject]@{ ExitCode = -1978335157; TimedOut = $false; Output = 'Failed when opening source(s)' }
+            }
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = 'unexpected reinstall' }
+        }
+        Mock Get-OSyncWingetLocalCatalogScopes {
+            return [pscustomobject]@{ Reliable = $true; UserCount = 1; MachineCount = 0; Error = $null }
+        }
+
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir) -NonInteractive
+
+        $report.status | Should -Be 'ok'
+        $report.skipped.Count | Should -Be 1
+        $report.ok.Count | Should -Be 0
+        Should -Invoke Get-OSyncWingetLocalCatalogScopes -Times 1 -Scope It
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
+    }
+
+    It 'defers instead of reinstalling when neither winget nor the local catalog can identify the package' {
+        $work = Join-Path $TestDrive 'work-offline-unknown'
+        & $script:NewWorkCopy $work
+        $stateDir = Join-Path $TestDrive 'state-offline-unknown'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -StateDir $stateDir | Out-Null
+        Mock Invoke-OSyncWingetInstall {
+            if ($Arguments[0] -eq 'list') {
+                return [pscustomobject]@{ ExitCode = -1978335157; TimedOut = $false; Output = 'Failed when opening source(s)' }
+            }
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = 'unexpected reinstall' }
+        }
+        Mock Get-OSyncWingetLocalCatalogScopes {
+            return [pscustomobject]@{ Reliable = $false; UserCount = 0; MachineCount = 0; Error = 'no exact ARP identity' }
+        }
+
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir) -NonInteractive
+
+        $report.status | Should -Be 'deferred'
+        $report.skipped.Count | Should -Be 0
+        $report.migrations.Count | Should -Be 1
+        $report.migrations[0].InstalledScope | Should -Be 'unknown'
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It -ParameterFilter { $Arguments[0] -eq 'install' }
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
@@ -1067,6 +1118,76 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.Reliable | Should -BeTrue
         $r.UserCount | Should -Be 1
         $r.MachineCount | Should -Be 1
+    }
+
+    It 'matches a traditional ARP entry by manifest ProductCode without WinGetPackageIdentifier' {
+        $pkgDir = Join-Path $TestDrive 'local-product-code'
+        New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\winget\7zip.7zip\7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') -Destination $pkgDir
+        $entries = @(
+            [pscustomobject]@{
+                Key = '{23170F69-40C1-2702-2602-000001000000}'
+                DisplayName = '7-Zip 26.02 (x64 edition)'
+                DisplayVersion = '26.02'
+                Publisher = 'Igor Pavlov'
+                Scope = 'user'
+            },
+            [pscustomobject]@{ Key = '{OTHER-PRODUCT}'; Scope = 'machine' }
+        )
+
+        $r = Get-OSyncWingetLocalCatalogScopes -WingetExe 'C:\fake\winget.exe' -PackageId '7zip.7zip' `
+            -PackageDir $pkgDir -InstalledEntries $entries
+
+        $r.Reliable | Should -BeTrue
+        $r.UserCount | Should -Be 1
+        $r.MachineCount | Should -Be 0
+    }
+
+    It 'matches AppsAndFeaturesEntries by exact display identity and rejects lookalikes' {
+        $pkgDir = Join-Path $TestDrive 'local-display-identity'
+        New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+        $yaml = Join-Path $pkgDir 'contoso.yaml'
+        [System.IO.File]::WriteAllText($yaml, @'
+PackageIdentifier: Contoso.App
+PackageVersion: 1.2.3
+Publisher: Contoso Ltd
+Installers:
+- InstallerType: exe
+  AppsAndFeaturesEntries:
+  - DisplayName: Contoso App
+    DisplayVersion: 1.2.3
+'@)
+        $entries = @(
+            [pscustomobject]@{ Key = 'contoso'; DisplayName = 'Contoso App'; Publisher = 'Contoso Ltd'; DisplayVersion = '1.2.3'; Scope = 'user' },
+            [pscustomobject]@{ Key = 'lookalike-name'; DisplayName = 'Contoso App'; Publisher = 'Other Ltd'; DisplayVersion = '9.9.9'; Scope = 'machine' },
+            [pscustomobject]@{ Key = 'lookalike-publisher'; DisplayName = 'Contoso App Extra'; Publisher = 'Contoso Ltd'; DisplayVersion = '1.2.3'; Scope = 'machine' }
+        )
+
+        $r = Get-OSyncWingetLocalCatalogScopes -WingetExe 'C:\fake\winget.exe' -PackageId 'Contoso.App' `
+            -PackageDir $pkgDir -InstalledEntries $entries
+
+        $r.Reliable | Should -BeTrue
+        $r.UserCount | Should -Be 1
+        $r.MachineCount | Should -Be 0
+    }
+
+    It 'fails closed instead of reporting absence when no exact local identity is available' {
+        $pkgDir = Join-Path $TestDrive 'local-no-identity'
+        New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $pkgDir 'plain.yaml'), @'
+PackageIdentifier: Contoso.Plain
+PackageVersion: 1.0.0
+Installers:
+- InstallerType: exe
+'@)
+
+        $r = Get-OSyncWingetLocalCatalogScopes -WingetExe 'C:\fake\winget.exe' -PackageId 'Contoso.Plain' `
+            -PackageDir $pkgDir -InstalledEntries @([pscustomobject]@{ Key = 'other'; DisplayName = 'Other App'; Scope = 'user' })
+
+        $r.Reliable | Should -BeFalse
+        $r.UserCount | Should -Be 0
+        $r.MachineCount | Should -Be 0
+        $r.Error | Should -BeLike '*absence cannot be inferred*'
     }
 
     It 'uses PackageFamilyName for MSIX and fails closed when that identity is missing' {
