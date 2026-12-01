@@ -6,28 +6,34 @@ PakageSync 需要明确 winget 包的首选安装 scope、失败后的跨 scope 
 
 ## Requirements
 
-### Requirement: 普通包统一采用 user-first scope
+### Requirement: 普通包默认对齐 A 端已安装 scope
 
-A 端普通包下载与 B 端普通包安装 SHALL 首先使用 user scope；首次成功后 MUST NOT 再发起 machine 尝试。旧配置中的 `winget.scope` MUST NOT 恢复 machine-first 行为。
+A 端 SHALL 通过 user/machine 两个本地 `winget list` 视图采集已选包的实际安装 scope，并以 `Id[@version] [user|machine]` 写入 winget 清单。仅单一 scope 明确命中时更新该字段；both、multiple、unknown 或包未安装时 MUST 保留原值。交付清单 SHALL 携带实际成功下载的 scope，B 端 SHALL 以它作为首次安装 scope。旧条目或旧交付清单无 scope 时 SHALL 保留 user-first 回退。旧配置中的 `winget.scope` MUST NOT 覆盖逐包目标。
 
-#### Scenario: A 端 user 下载首次成功
+#### Scenario: A 端已安装 scope 为 machine
 
-- **WHEN** A 端以 user scope 成功下载普通包及清单
-- **THEN** 导出使用该 user 载荷且不发起 machine 下载
+- **WHEN** A 端仅在 machine 视图识别到普通包
+- **THEN** 清单记录 machine，下载首次即使用 machine，交付清单也携带 machine
+- **AND** B 端首次安装使用 machine 并复用统一提升边界
 
-#### Scenario: B 端 user 安装首次成功
+#### Scenario: 首选 scope 首次成功
 
-- **WHEN** B 端以 user scope 成功安装普通包
-- **THEN** 该包以实际 user scope 记入成功报告且不发起 machine 安装
+- **WHEN** A 端下载或 B 端安装以目标 scope 首次成功
+- **THEN** 系统使用该载荷或安装结果且不发起另一 scope 的尝试
+
+#### Scenario: 旧清单无 scope
+
+- **WHEN** 普通包条目只有 `Id` 或 `Id@version`
+- **THEN** A 端下载与 B 端安装仍先使用 user scope
 
 #### Scenario: 旧配置仍含失效首选键
 
 - **WHEN** B 端读取仍含 `winget.scope: machine` 的旧配置
-- **THEN** 配置继续可解析且普通包仍先使用 user scope
+- **THEN** 配置继续可解析且该键不覆盖清单中的逐包目标 scope
 
 ### Requirement: 仅明确 scope 错误触发一次 machine 重试
 
-普通包仅在无适用安装器或拒绝访问时 SHALL 以 machine 重试一次；portable 额外允许 `0x8A150052`、`0x8A150054`、`0x8A150057`。其他失败 MUST NOT 自动重试。
+首选 user 的普通包仅在无适用安装器或拒绝访问时 SHALL 以 machine 重试一次；portable 额外允许 `0x8A150052`、`0x8A150054`、`0x8A150057`。其他失败 MUST NOT 自动重试，首选 machine 的失败 MUST NOT 自动回退 user。
 
 #### Scenario: 无适用安装器触发提升
 
@@ -79,30 +85,35 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 - **THEN** 首次安装即使用 machine scope
 - **AND** 装后继续验证机器 PATH 与对应可执行文件可解析
 
-### Requirement: 独立本地版本记录驱动所有增量跳过
+### Requirement: 独立本地版本与 scope 记录驱动增量跳过
 
-系统 SHALL 以 `system-state.json` 中 PakageSync 自己写入的包 ID 与 `PackageVersion` 作为本地应用清单。state-match、同代 NO-OP、内容等价跳过和整轮快速 NO-OP MUST NOT 调用 `winget list`、查询 ARP/AppX 或比较安装器 SHA256。
+系统 SHALL 以 `system-state.json` 中 PakageSync 自己写入的包 ID、`PackageVersion` 和实际安装 scope 作为本地应用记录。无目标 scope 的旧交付只比较 ID 与版本；有目标 scope 的交付还必须匹配记录 scope。state-match、同代 NO-OP、内容等价跳过和整轮快速 NO-OP MUST NOT 调用 `winget list`、查询 ARP/AppX 或比较安装器 SHA256。
 
-#### Scenario: 本地版本匹配
+#### Scenario: 本地版本与目标 scope 匹配
 
-- **WHEN** 当前清单包 ID 与 `PackageVersion` 和本地记录一致
+- **WHEN** 当前清单包 ID、`PackageVersion` 与本地记录一致，且目标 scope 为空或等于记录 scope
 - **THEN** 系统跳过该包且不解析或执行 winget
-- **AND** 不读取安装器 SHA256、ARP、AppX 或实际 scope
+- **AND** 不读取安装器 SHA256、ARP、AppX 或实际安装状态
+
+#### Scenario: 同版本 scope 不匹配或旧记录缺 scope
+
+- **WHEN** 有目标 scope 的交付与本地版本一致，但记录 scope 不同或缺失
+- **THEN** 系统不得跳过，按目标 scope 执行安装并在成功后回写实际 scope
 
 #### Scenario: 同代或内容等价
 
 - **WHEN** 当前代已应用或类别内容与已验证基线等价
-- **THEN** 系统直接跳过，不因实际安装状态、scope 或本地注册表视图重新打开该类别
+- **THEN** 系统直接跳过，不因实际安装状态或本地注册表视图重新打开该类别
 
 #### Scenario: 无网或没有任何 winget source
 
 - **WHEN** B 端无网、源不可访问或已移除全部联网 source
-- **THEN** 无更新的本地记录包仍正常跳过
+- **THEN** 本地记录完全匹配的包仍正常跳过
 - **AND** 不产生 winget list、源初始化、ARP 或 AppX 探测错误
 
-### Requirement: 版本变化进入正常安装更新
+### Requirement: 版本或记录 scope 变化进入正常安装更新
 
-本地无记录或清单 `PackageVersion` 与记录不同的包 SHALL 走正常 user-first 安装与既有 machine 重试逻辑；成功后更新本地版本记录。
+本地无记录、清单 `PackageVersion` 与记录不同，或新交付的目标 scope 与记录不同/记录缺 scope 的包 SHALL 按交付目标 scope 安装；旧条目沿用 user-first 与既有 machine 重试逻辑。成功后更新本地版本与实际 scope 记录。
 
 #### Scenario: 无本地记录
 
@@ -114,14 +125,14 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 - **WHEN** 清单版本与本地记录不同
 - **THEN** 系统执行正常安装或更新并在成功后写入新版本
 
-#### Scenario: 同版本安装器变化
+#### Scenario: 同版本安装器或实际安装视图变化
 
-- **WHEN** 包 ID 与版本未变但安装器 SHA256 或实际安装视图变化
-- **THEN** 系统忽略该差异，不重装、不迁移 scope
+- **WHEN** 包 ID、版本与记录 scope 均满足目标，但安装器 SHA256 或实际安装视图变化
+- **THEN** 系统忽略该差异，不重装、不探测或自动迁移 scope
 
 ### Requirement: 本地记录边界明确且可人工恢复
 
-系统 MUST NOT 宣称能发现手动卸载、外部升级或 scope 漂移。需要重装同版本包时，运维 SHALL 删除对应本地记录或发布版本变化。
+系统 MUST NOT 宣称能发现手动卸载、外部升级或脱离本地记录的实际 scope 漂移。需要重装记录完全匹配的同版本包时，运维 SHALL 删除对应本地记录或发布版本/目标 scope 变化。
 
 #### Scenario: 手动卸载同版本包
 
@@ -132,7 +143,7 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 #### Scenario: WhatIf 预演
 
 - **WHEN** 用户执行 WhatIf
-- **THEN** 系统仅比较清单版本与本地记录并报告 recorded、update-available 或 not-recorded
+- **THEN** 系统仅比较清单版本、目标 scope 与本地记录并报告 recorded、update-available、scope-mismatch 或 not-recorded
 - **AND** 不执行 winget、ARP、AppX、卸载或 sudo
 
 ### Requirement: portable 残破清理不引入健康状态探测
@@ -146,14 +157,14 @@ Python/Node runtime bootstrap SHALL 固定使用 machine scope，MUST NOT 先尝
 
 ### Requirement: 安装决策和本地跳过可观测
 
-报告与日志 SHALL 记录各次安装 scope 和退出码，以及基于本地版本记录的 skipped 条目；成功记录中的 SHA256 与 scope 仅作诊断，不参与后续跳过。
+报告与日志 SHALL 记录各次安装 scope 和退出码，以及基于本地记录的 skipped 条目；成功记录中的 SHA256 不参与后续跳过，scope 在有目标 scope 的交付中参与后续跳过。
 
 #### Scenario: 提升成功报告
 
 - **WHEN** user 首次安装失败后 machine 重试成功
 - **THEN** 成功条目包含实际 machine scope、提升标记及两次安装退出码
 
-#### Scenario: 本地版本跳过报告
+#### Scenario: 本地记录跳过报告
 
-- **WHEN** 包因本地版本匹配被跳过
-- **THEN** skipped 条目包含包 ID、版本和 state-match 原因，且不要求 SHA256 字段
+- **WHEN** 包因本地版本及所需 scope 匹配被跳过
+- **THEN** skipped 条目包含包 ID、版本、目标 scope 和 state-match 原因，且不要求 SHA256 字段

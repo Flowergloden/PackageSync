@@ -15,7 +15,7 @@ BeforeAll {
 }
 
 Describe 'Read-OSyncWingetList' {
-    It 'parses Id and Id@version entries into objects with Id/Version/Line fields' {
+    It 'parses legacy entries into Id/Version/Scope/Line fields' {
         $result = @(Read-OSyncWingetList -Path (Join-Path $fixtures 'winget-list.txt'))
         $result.Count | Should -Be 4
         $result[0].Id | Should -Be '7zip.7zip'
@@ -29,6 +29,24 @@ Describe 'Read-OSyncWingetList' {
         # Line numbers point at the source lines (1-based).
         $result[0].Line | Should -Be 4
         $result[3].Line | Should -Be 7
+    }
+
+    It 'parses the optional A-side installed scope while keeping legacy entries unscoped' {
+        $file = Join-Path $TestDrive 'scopes.txt'
+        @('7zip.7zip@26.06 machine', 'Git.Git USER', 'Microsoft.PowerToys') | Set-Content -LiteralPath $file -Encoding UTF8
+        $result = @(Read-OSyncWingetList -Path $file)
+        $result.Count | Should -Be 3
+        $result[0].Scope | Should -Be 'machine'
+        $result[0].Version | Should -Be '26.06'
+        $result[1].Scope | Should -Be 'user'
+        $result[1].Version | Should -BeNullOrEmpty
+        $result[2].Scope | Should -BeNullOrEmpty
+    }
+
+    It 'rejects an unknown scope with the source line number' {
+        $file = Join-Path $TestDrive 'bad-scope.txt'
+        @('7zip.7zip@26.06 machine', 'Git.Git@2.0 global') | Set-Content -LiteralPath $file -Encoding UTF8
+        { Read-OSyncWingetList -Path $file } | Should -Throw -ExpectedMessage '*line 2*scope*'
     }
 
     It 'skips comments and blank lines and de-duplicates by Id (case-insensitive, first wins)' {

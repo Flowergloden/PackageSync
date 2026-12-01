@@ -523,7 +523,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         (Get-OSyncFileSha256 -Path $stateFile) | Should -Be $before
     }
 
-    It 'WhatIf uses only local version records with ZERO winget, uninstall, install or sudo calls' {
+    It 'WhatIf uses local version/scope records with ZERO winget, uninstall, install or sudo calls' {
         $repo = Join-Path $TestDrive 'r9-local-plan'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's9-local-plan'

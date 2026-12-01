@@ -53,9 +53,10 @@
         a user-scope attempt failed with a whitelisted scope error and the
         machine-scope retry was executed through the elevation executor)
     satisfied entries:    { Id, Version, Sha256, ExitCode, Scope, ScopeEscalated, ScopeAttempts }
-    skipped entries:      { Id, Version, Reason='state-match' }
-        (P2 incremental: the local application record has the same package
-        version; installer hashes and live installation state are not queried)
+    skipped entries:      { Id, Version, Scope, Reason='state-match' }
+        (P2 incremental: version must match; a scoped delivery also requires
+        the recorded scope to match. Installer hashes and live installation
+        state are not queried)
     failed entries:       { Id, ExitCode, Output, ScopeAttempts = [...] }
         (always retains every attempt with its scope and exit code)
 
@@ -70,11 +71,10 @@
   from state is never executed (Oracle r3-B1). -WingetExePath is a test seam
   only (same contract as Export-OSyncWinget).
 
-  USER-FIRST SCOPE (winget-user-first-scope-migration): regular packages are
-  installed with --scope user FIRST (the removed config.winget.scope key is
-  never read; manifests declaring Scope: user or MSIX/AppX are naturally
-  user-scope anyway). Only the explicit scope-error whitelist may escalate
-  the single retry to --scope machine:
+  TARGET SCOPE: regular packages use the A-side installed scope carried by
+  winget\packages.txt. Legacy entries without scope retain a user-first
+  fallback (the removed config.winget.scope key is never read). Only a failed
+  user attempt may escalate once to --scope machine, using this whitelist:
     - ALL packages: no applicable installer (0x8A150010) and access denied
       (0x80070005);
     - PORTABLE packages only: 0x8A150052 / 0x8A150054 / 0x8A150057.
@@ -621,12 +621,17 @@ function Get-OSyncWingetWhatIfPlan {
                 break
             }
         }
-        $isMatch = ($null -ne $info) -and ($null -ne $record) -and
+        $versionMatch = ($null -ne $info) -and ($null -ne $record) -and
             ($record -is [System.Collections.IDictionary]) -and
             ([string]::Equals([string]$record['version'], [string]$info.PackageVersion, [System.StringComparison]::OrdinalIgnoreCase))
-        $status = $(if ($isMatch) { 'recorded' } elseif ($null -ne $record) { 'update-available' } else { 'not-recorded' })
-        $action = $(if ($isMatch) { 'already recorded locally; no install' } else { 'WOULD INSTALL OR UPDATE (user-first)' })
-        $plan += [pscustomobject]@{ Id = $entry.Id; Status = $status; Action = $action }
+        $hasTargetScope = [string]$entry.Scope -in @('user', 'machine')
+        $scopeMatch = -not $hasTargetScope -or ($versionMatch -and
+            [string]::Equals([string]$record['scope'], [string]$entry.Scope, [System.StringComparison]::OrdinalIgnoreCase))
+        $isMatch = $versionMatch -and $scopeMatch
+        $status = $(if ($isMatch) { 'recorded' } elseif ($versionMatch) { 'scope-mismatch' } elseif ($null -ne $record) { 'update-available' } else { 'not-recorded' })
+        $targetScope = $(if ($hasTargetScope) { ([string]$entry.Scope).ToLowerInvariant() } else { 'user' })
+        $action = $(if ($isMatch) { 'already recorded locally; no install' } else { "WOULD INSTALL OR UPDATE (scope=$targetScope)" })
+        $plan += [pscustomobject]@{ Id = $entry.Id; Status = $status; Action = $action; TargetScope = $(if ($hasTargetScope) { $targetScope } else { $null }) }
     }
     return $plan
 }
@@ -797,7 +802,7 @@ function Get-OSyncWingetInstallOutcome {
     Owns the whole single-attempt path: build the --scope arguments, invoke
     Invoke-OSyncWingetInstall (or the elevation executor for -Elevate),
     truncate the captured output to the last 15 lines, and classify the
-    result. The user-first attempt and the whitelisted machine retry both
+    result. The preferred attempt and the whitelisted machine retry both
     call this helper, so the argument set, the tail truncation and the
     classification cannot drift between the two paths.
 #>
@@ -1131,22 +1136,32 @@ function Invoke-OSyncWingetApply {
             }
         }
 
-        $isMatch = ($null -ne $info) -and
+        $versionMatch = ($null -ne $info) -and
                    (-not [string]::IsNullOrWhiteSpace([string]$info.PackageVersion)) -and
                    ($null -ne $record) -and
                    ($record -is [System.Collections.IDictionary]) -and
                    ([string]::Equals([string]$record['version'], [string]$info.PackageVersion, [System.StringComparison]::OrdinalIgnoreCase))
+        $hasTargetScope = [string]$entry.Scope -in @('user', 'machine')
+        $scopeMatch = -not $hasTargetScope -or ($versionMatch -and
+            [string]::Equals([string]$record['scope'], [string]$entry.Scope, [System.StringComparison]::OrdinalIgnoreCase))
+        $isMatch = $versionMatch -and $scopeMatch
 
         if ($isMatch) {
             $skipped += [pscustomobject]@{
                 Id      = $entry.Id
                 Version = $info.PackageVersion
+                Scope   = $(if ($hasTargetScope) { ([string]$entry.Scope).ToLowerInvariant() } else { $null })
                 Reason  = 'state-match'
             }
             Write-OSyncLog -Category 'winget' -Level 'Info' `
                 -Message ("winget package {0}@{1} matches the local application record - install skipped" -f $entry.Id, $info.PackageVersion) `
-                -Data @{ Id = $entry.Id; Version = $info.PackageVersion } -Config $Config | Out-Null
+                -Data @{ Id = $entry.Id; Version = $info.PackageVersion; Scope = $entry.Scope } -Config $Config | Out-Null
             continue
+        }
+        if ($versionMatch -and $hasTargetScope) {
+            Write-OSyncLog -Category 'winget' -Level 'Info' `
+                -Message ("winget package {0}@{1} has recorded scope '{2}' but target scope is '{3}' - reinstalling with the target scope" -f $entry.Id, $info.PackageVersion, $record['scope'], $entry.Scope) `
+                -Data @{ Id = $entry.Id; Version = $info.PackageVersion; RecordedScope = $record['scope']; TargetScope = $entry.Scope } -Config $Config | Out-Null
         }
         $pendingInstall += $entry
     }
@@ -1233,18 +1248,37 @@ function Invoke-OSyncWingetApply {
             # Portable gate for the user->machine escalation whitelist.
             $isPortable = Test-OSyncWingetIsPortable -PackageDir $pkgDir
 
-            # USER-FIRST: every regular package installs with --scope user
-            # first. Manifests declaring Scope: user / MSIX/AppX are naturally
-            # user-scope and additionally never escalate (gate below).
-            $first = Invoke-OSyncWingetInstallAttempt -WingetExe $wingetExe -ManifestDir $manifestDir `
-                -Scope 'user' -Architecture $arch -Entry $entry -Config $Config
+            # Prefer the A-side scope carried by the delivered package list.
+            # Legacy entries without scope retain the user-first fallback.
+            $targetScope = 'user'
+            if ([string]$entry.Scope -in @('user', 'machine')) {
+                $targetScope = ([string]$entry.Scope).ToLowerInvariant()
+            }
+            try {
+                $first = Invoke-OSyncWingetInstallAttempt -WingetExe $wingetExe -ManifestDir $manifestDir `
+                    -Scope $targetScope -Architecture $arch -Entry $entry -Config $Config `
+                    -Elevate:($targetScope -eq 'machine') -NonInteractive:$NonInteractive
+            }
+            catch {
+                $failure = [pscustomobject]@{
+                    Id            = $entry.Id
+                    ExitCode      = -1
+                    Output        = $_.Exception.Message
+                    ScopeAttempts = @([pscustomobject]@{ Scope = $targetScope; ExitCode = -1 })
+                }
+                $failed += $failure
+                Write-OSyncLog -Category 'winget' -Level 'Warning' `
+                    -Message ("winget install could not start for {0} at scope '{1}' - {2}" -f $entry.Id, $targetScope, $_.Exception.Message) `
+                    -Data $failure -Config $Config | Out-Null
+                continue
+            }
 
             if ($first.Outcome -eq 'timedout') {
                 $failure = [pscustomobject]@{
                     Id            = $entry.Id
                     ExitCode      = -1
                     Output        = 'winget install timed out'
-                    ScopeAttempts = @([pscustomobject]@{ Scope = 'user'; ExitCode = -1 })
+                    ScopeAttempts = @([pscustomobject]@{ Scope = $first.Scope; ExitCode = -1 })
                 }
                 $failed += $failure
                 Write-OSyncLog -Category 'winget' -Level 'Warning' `
@@ -1257,6 +1291,7 @@ function Invoke-OSyncWingetApply {
             # scope error AND the manifest does not itself forbid machine
             # scope (explicit Scope: user, or MSIX/AppX).
             $needsEscalation =
+                ($first.Scope -eq 'user') -and
                 ($first.Outcome -eq 'failed') -and
                 -not (Test-OSyncWingetNeedsUserScope -PackageDir $pkgDir) -and
                 (Test-OSyncWingetNeedsMachineScopeRetry -ExitCode $first.ExitCode -Output $first.RawOutput -IsPortable:$isPortable)

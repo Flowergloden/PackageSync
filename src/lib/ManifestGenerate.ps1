@@ -84,10 +84,13 @@ function Get-OSyncInstalledWinget {
         Resolves winget.exe via Resolve-OSyncWingetExePath (override with
         -WingetExePath for tests), runs
           winget export -o <temp.json> --include-versions --accept-source-agreements
-        and parses Sources[].Packages[] into @{ Id; Version } objects
-        (PackageIdentifier / Version). Throws with a clear message when
-        winget.exe is unavailable, the export exits non-zero, or the JSON
-        cannot be parsed. The temporary export file is removed in finally.
+        and parses Sources[].Packages[] into @{ Id; Version; Scope } objects
+        (PackageIdentifier / Version). Two scoped winget list queries
+        identify a package's installed scope; ambiguous or unreliable
+        results leave Scope null so an existing manifest value is retained.
+        Throws with a clear message when winget.exe is unavailable, the export
+        exits non-zero, or the JSON cannot be parsed. The temporary export file
+        is removed in finally.
     #>
     [CmdletBinding()]
     param(
@@ -127,8 +130,36 @@ function Get-OSyncInstalledWinget {
                     if ([string]::IsNullOrWhiteSpace($id)) { continue }
                     $version = $null
                     if ($null -ne $pkg.Version) { $version = [string]$pkg.Version }
-                    $packages += [pscustomobject]@{ Id = $id; Version = $version }
+                    $packages += [pscustomobject]@{ Id = $id; Version = $version; Scope = $null }
                 }
+            }
+        }
+
+        if ($packages.Count -gt 0) {
+            $invokeList = {
+                param([string]$Scope)
+                $prevEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    $output = & $WingetExePath list --scope $Scope --accept-source-agreements --disable-interactivity 2>&1 | Out-String
+                    $exitCode = $LASTEXITCODE
+                }
+                catch {
+                    $output = $_.Exception.Message
+                    $exitCode = -1
+                }
+                finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                return [pscustomobject]@{ ExitCode = $exitCode; TimedOut = $false; Output = $output }
+            }
+            $userQuery = & $invokeList 'user'
+            $machineQuery = & $invokeList 'machine'
+            foreach ($package in $packages) {
+                $user = Resolve-OSyncWingetScopeProbe -Result $userQuery -PackageId $package.Id
+                $machine = Resolve-OSyncWingetScopeProbe -Result $machineQuery -PackageId $package.Id
+                if ($user -eq 'present' -and $machine -eq 'absent') { $package.Scope = 'user' }
+                elseif ($machine -eq 'present' -and $user -eq 'absent') { $package.Scope = 'machine' }
             }
         }
         return $packages
@@ -561,6 +592,9 @@ function New-OSyncManifestCandidates {
             }
             else {
                 $pinned = "$($inst.Id)@$($inst.Version)"
+            }
+            if ([string]$inst.Scope -in @('user', 'machine')) {
+                $pinned += " $($([string]$inst.Scope).ToLowerInvariant())"
             }
         }
         elseif ($Category -eq 'pip') {

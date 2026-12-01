@@ -269,13 +269,36 @@ Describe 'ManifestGenerate' {
             $script:FakeWinget = New-OFakeWinget -FixturePath $script:WingetFixture -MarkerPath $script:WingetMarker
         }
 
-        It 'parses Sources[].Packages into Id/Version objects (fixture JSON written to the -o path)' {
+        It 'parses Id/Version and leaves scope unknown when the list views are unreliable' {
             $result = @(Get-OSyncInstalledWinget -WingetExePath $script:FakeWinget)
             $result.Count | Should -Be 2
             $result[0].Id | Should -Be '7zip.7zip'
             $result[0].Version | Should -Be '26.02'
             $result[1].Id | Should -Be 'Microsoft.PowerToys'
             $result[1].Version | Should -BeNullOrEmpty
+            $result[0].Scope | Should -BeNullOrEmpty
+            $result[1].Scope | Should -BeNullOrEmpty
+        }
+
+        It 'collects unambiguous user and machine scopes from two winget list views' {
+            $fake = Join-Path $TestDrive 'fakewinget-scopes.cmd'
+            $content = @(
+                '@echo off',
+                'echo %*| findstr /C:"export" >nul',
+                'if errorlevel 1 goto list',
+                "type `"$script:WingetFixture`" > `"%~3`"",
+                'exit /b 0',
+                ':list',
+                'echo %*| findstr /C:"--scope user" >nul',
+                'if not errorlevel 1 echo 7-Zip 7zip.7zip 26.02',
+                'echo %*| findstr /C:"--scope machine" >nul',
+                'if not errorlevel 1 echo PowerToys Microsoft.PowerToys 1.0.0',
+                'exit /b 0'
+            ) -join "`r`n"
+            [System.IO.File]::WriteAllText($fake, $content, [System.Text.Encoding]::ASCII)
+            $result = @(Get-OSyncInstalledWinget -WingetExePath $fake)
+            $result[0].Scope | Should -Be 'user'
+            $result[1].Scope | Should -Be 'machine'
         }
 
         It 'throws when winget.exe cannot be resolved' {
@@ -513,6 +536,14 @@ Describe 'ManifestGenerate' {
             $entries[1].Key | Should -Be 'microsoft.powertoys'
             $entries[1].Preselected | Should -BeFalse
             $entries[1].PinnedText | Should -Be 'Microsoft.PowerToys@1.0.0'
+        }
+
+        It 'writes the collected A-side scope into selected winget entries' {
+            Set-Content -LiteralPath (Join-Path $script:ManifestsDir 'winget-packages.txt') -Value @('7zip.7zip@24.08') -Encoding UTF8
+            $entries = @(Invoke-OTestMerge -Category @('winget') -InstalledByCategory @{
+                winget = @([pscustomobject]@{ Id = '7zip.7zip'; Version = '26.02'; Scope = 'MACHINE' })
+            })
+            $entries[0].PinnedText | Should -Be '7zip.7zip@26.02 machine'
         }
 
         It 'marks existing-only entries with (not installed) and keeps their original text as PinnedText' {

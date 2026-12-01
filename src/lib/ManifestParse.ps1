@@ -21,14 +21,15 @@ $script:NpmNameSegmentPattern = '^[a-z0-9][a-z0-9._~-]*$'
 function Read-OSyncWingetList {
     <#
     .SYNOPSIS
-    Parses a winget package list (one 'Id' or 'Id@version' entry per line).
+    Parses a winget package list (one 'Id[@version] [user|machine]' entry per line).
 
     .DESCRIPTION
     Skips blank lines and '#' comments (full-line or inline), de-duplicates
     entries by Id (case-insensitive, first occurrence wins) and returns an
-    array of objects with Id / Version / Line properties. Version is $null
-    when the entry is not pinned. A malformed line raises an error whose
-    message contains the line number.
+    array of objects with Id / Version / Scope / Line properties. Version is
+    $null when the entry is not pinned. Scope is $null for legacy entries;
+    when present it records the A-side installed scope. A malformed line
+    raises an error whose message contains the line number.
     #>
     [CmdletBinding()]
     param(
@@ -54,22 +55,35 @@ function Read-OSyncWingetList {
         $trimmed = ($line -split '#', 2)[0].Trim()
         if ([string]::IsNullOrEmpty($trimmed)) { continue }
 
+        $tokens = @($trimmed -split '\s+')
+        if ($tokens.Count -gt 2) {
+            throw "Invalid winget list entry at line ${lineNo}: '$line' (expected 'Id[@version] [user|machine]')."
+        }
+        $spec = $tokens[0]
+        $scope = $null
+        if ($tokens.Count -eq 2) {
+            if ($tokens[1] -notmatch '^(?i:user|machine)$') {
+                throw "Invalid winget list entry at line ${lineNo}: '$line' (scope must be 'user' or 'machine')."
+            }
+            $scope = $tokens[1].ToLowerInvariant()
+        }
+
         # Optional '@version' - split at the first '@'.
-        if ($trimmed.Contains('@')) {
-            $at = $trimmed.IndexOf('@')
-            $id = $trimmed.Substring(0, $at)
-            $version = $trimmed.Substring($at + 1)
+        if ($spec.Contains('@')) {
+            $at = $spec.IndexOf('@')
+            $id = $spec.Substring(0, $at)
+            $version = $spec.Substring($at + 1)
             if ($version -notmatch '^[^\s@]+$') {
                 throw "Invalid winget list entry at line ${lineNo}: '$line' (version after '@' must be non-empty and free of whitespace or '@')."
             }
         }
         else {
-            $id = $trimmed
+            $id = $spec
             $version = $null
         }
 
         if ($id -notmatch $script:WingetIdPattern) {
-            throw "Invalid winget list entry at line ${lineNo}: '$line' (expected 'Id' or 'Id@version' where Id has at least 2 dot-separated segments)."
+            throw "Invalid winget list entry at line ${lineNo}: '$line' (expected 'Id[@version] [user|machine]' where Id has at least 2 dot-separated segments)."
         }
 
         # De-duplicate by Id, case-insensitive; first occurrence wins.
@@ -79,6 +93,7 @@ function Read-OSyncWingetList {
             $results += [pscustomobject]@{
                 Id      = $id
                 Version = $version
+                Scope   = $scope
                 Line    = $lineNo
             }
         }

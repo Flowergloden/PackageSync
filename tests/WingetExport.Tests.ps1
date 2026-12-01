@@ -206,6 +206,14 @@ Describe 'WingetExport: packages.txt content (only successful IDs)' {
         ($lines -join "`n") -match 'Foo\.Bar999' | Should -BeFalse
     }
 
+    It 'writes the actual successful scope when it differs from the requested scope' {
+        $list = @([pscustomobject]@{ Id = '7zip.7zip'; Version = '26.02'; Scope = 'user'; Line = 1 })
+        $lines = @(Get-OSyncWingetPackagesTxtContent -ParsedList $list -OkIds @('7zip.7zip') -OkScopes @{
+            '7zip.7zip' = @{ Scope = 'machine' }
+        })
+        $lines[0] | Should -Be '7zip.7zip@26.02 machine'
+    }
+
     It 'writes unpinned successful IDs as bare Id and writes nothing when all failed' {
         $lines = @(Get-OSyncWingetPackagesTxtContent -ParsedList $script:pkgList -OkIds @('OpenJS.NodeJS.LTS'))
         $lines.Count | Should -Be 1
@@ -382,7 +390,7 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
 
         # packages.txt contains ONLY the successful ID.
         $packagesTxt = [System.IO.File]::ReadAllText((Join-Path $staging 'winget\packages.txt'), [System.Text.Encoding]::UTF8)
-        $packagesTxt.Trim() | Should -Be 'synthetic.SampleApp@1.0.0'
+        $packagesTxt.Trim() | Should -Be 'synthetic.SampleApp@1.0.0 user'
 
         # Export report JSON exists and parses.
         $reportJson = [System.IO.File]::ReadAllText((Join-Path $staging 'reports\winget-export-report.json'), [System.Text.Encoding]::UTF8)
@@ -434,6 +442,22 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope user' }).Count | Should -Be 1
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope machine' }).Count | Should -Be 0
     }
+    It 'uses the A-side machine scope directly and delivers that target to B' {
+        $staging = Join-Path $TestDrive 'staging-preferred-machine'
+        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
+        $list = @([pscustomobject]@{ Id = 'synthetic.MachineScope'; Version = '1.0.0'; Scope = 'machine'; Line = 1 })
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging -Config $script:testConfig -WingetExePath $script:fakeWinget
+
+        $report.ok[0].Scope | Should -Be 'machine'
+        @($report.ok[0].ScopeAttempts) | Should -Be @('machine')
+        $packagesTxt = [System.IO.File]::ReadAllText((Join-Path $staging 'winget\packages.txt'), [System.Text.Encoding]::UTF8)
+        $packagesTxt.Trim() | Should -Be 'synthetic.MachineScope@1.0.0 machine'
+        $invocations = @(Get-Content -LiteralPath $script:fakeLog)
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope user' }).Count | Should -Be 0
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope machine' }).Count | Should -Be 1
+    }
+
     It 'classifies the winget service-unavailable exit code in failure reports' {
         Get-OSyncWingetDownloadFailureReason -ExitCode -1978335123 |
             Should -Be 'winget service unavailable'
@@ -569,7 +593,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
 
         # Reused IDs still land in packages.txt.
         $packagesTxt = [System.IO.File]::ReadAllText((Join-Path $staging 'winget\packages.txt'), [System.Text.Encoding]::UTF8)
-        $packagesTxt.Trim() | Should -Be 'synthetic.SampleApp@1.0.0'
+        $packagesTxt.Trim() | Should -Be 'synthetic.SampleApp@1.0.0 user'
     }
 
     It 're-downloads (never reuses) when the local previous report is old and lacks scope fields' {

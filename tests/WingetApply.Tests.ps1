@@ -617,6 +617,9 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Mock Resolve-OSyncWingetExePath { return 'C:\fake\winget.exe' }
         Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
         Mock Stop-OSyncHttpServer { }
+        Mock Invoke-OSyncWingetElevated {
+            return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = 'mocked elevated install' }
+        }
         Mock Invoke-OSyncWingetInstall {
             if ($Arguments[0] -eq 'list') {
                 # User view shows the package; machine view is empty.
@@ -648,6 +651,72 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
         Should -Invoke Resolve-OSyncWingetExePath -Times 0 -Scope It
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
+    }
+
+    It 'skips a scoped package only when both version and recorded scope match' {
+        $work = Join-Path $TestDrive 'work-scope-match'
+        & $script:NewWorkCopy $work
+        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 user`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $stateDir = Join-Path $TestDrive 'state-scope-match'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -Scope 'user' -StateDir $stateDir | Out-Null
+
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir)
+
+        $report.skipped.Count | Should -Be 1
+        $report.skipped[0].Scope | Should -Be 'user'
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncWingetElevated -Times 0 -Scope It
+        Should -Invoke Resolve-OSyncWingetExePath -Times 0 -Scope It
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
+    }
+
+    It 'reinstalls a same-version scope mismatch at the A-side target and updates the local record' {
+        $work = Join-Path $TestDrive 'work-scope-mismatch'
+        & $script:NewWorkCopy $work
+        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 machine`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $stateDir = Join-Path $TestDrive 'state-scope-mismatch'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -Scope 'user' -StateDir $stateDir | Out-Null
+
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir) -NonInteractive
+
+        $report.skipped.Count | Should -Be 0
+        $report.ok.Count | Should -Be 1
+        $report.ok[0].Scope | Should -Be 'machine'
+        Should -Invoke Invoke-OSyncWingetElevated -Times 1 -Scope It -ParameterFilter { $Arguments -contains '--scope' -and $Arguments -contains 'machine' }
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        $state = Get-OSyncState -Category winget -StateDir $stateDir
+        $state.winget['7zip.7zip'].scope | Should -Be 'machine'
+    }
+
+    It 'backfills a missing local scope instead of skipping a scoped delivery' {
+        $work = Join-Path $TestDrive 'work-scope-backfill'
+        & $script:NewWorkCopy $work
+        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 user`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $stateDir = Join-Path $TestDrive 'state-scope-backfill'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -StateDir $stateDir | Out-Null
+
+        $report = Invoke-OSyncWingetApply -WorkDir $work -Config (& $script:NewConfig $stateDir)
+
+        $report.ok.Count | Should -Be 1
+        $report.ok[0].Scope | Should -Be 'user'
+        $state = Get-OSyncState -Category winget -StateDir $stateDir
+        $state.winget['7zip.7zip'].scope | Should -Be 'user'
+    }
+
+    It 'reports scope-mismatch in WhatIf without invoking winget' {
+        $work = Join-Path $TestDrive 'work-scope-whatif'
+        & $script:NewWorkCopy $work
+        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 machine`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $stateDir = Join-Path $TestDrive 'state-scope-whatif'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -Scope 'user' -StateDir $stateDir | Out-Null
+
+        $plan = @(Get-OSyncWingetWhatIfPlan -RepoRoot $work -Config (& $script:NewConfig $stateDir))
+
+        $plan[0].Status | Should -Be 'scope-mismatch'
+        $plan[0].TargetScope | Should -Be 'machine'
+        $plan[0].Action | Should -BeLike '*scope=machine*'
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncWingetElevated -Times 0 -Scope It
     }
 
     It 'skips reinstall without using the offline local ARP catalog' {

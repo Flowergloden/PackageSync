@@ -15,15 +15,26 @@ function Update-OSyncManifestVersions {
         default  { $null = Read-OSyncNpmList -Path $Path }
     }
     $versions = @{}
+    $scopes = @{}
     foreach ($package in $Installed) {
         $name = if ($Category -eq 'winget') { [string]$package.Id } else { [string]$package.Name }
-        $version = [string]$package.Version
-        if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($version) -or
-            $version -match '[\s@#;]' -or $version -eq 'unknown') { continue }
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
         $key = if ($Category -eq 'pip') { ConvertTo-OSyncPep503Name -Name $name } else { $name.ToLowerInvariant() }
-        # Multiple installations with conflicting versions cannot safely be pinned.
-        if ($versions.ContainsKey($key) -and $versions[$key] -ne $version) { $versions[$key] = $null }
-        else { $versions[$key] = $version }
+        $version = [string]$package.Version
+        if (-not [string]::IsNullOrWhiteSpace($version) -and
+            $version -notmatch '[\s@#;]' -and $version -ne 'unknown') {
+            # Multiple installations with conflicting versions cannot safely be pinned.
+            if ($versions.ContainsKey($key) -and $versions[$key] -ne $version) { $versions[$key] = $null }
+            else { $versions[$key] = $version }
+        }
+        if ($Category -eq 'winget') {
+            $scope = [string]$package.Scope
+            if ($scope -match '^(?i:user|machine)$') {
+                $scope = $scope.ToLowerInvariant()
+                if ($scopes.ContainsKey($key) -and $scopes[$key] -ne $scope) { $scopes[$key] = $null }
+                else { $scopes[$key] = $scope }
+            }
+        }
     }
 
     $original = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
@@ -35,6 +46,8 @@ function Update-OSyncManifestVersions {
     for ($i = 0; $i -lt $parts.Count; $i += 2) {
         $pattern = if ($Category -eq 'pip') {
             '^(?<indent>\s*)(?<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?<extras>\[[^\]]+\])?(?:==[^\s;#*=]+)?(?<suffix>\s*(?:;[^#]*)?(?:#.*)?)$'
+        } elseif ($Category -eq 'winget') {
+            '^(?<indent>\s*)(?<name>[^\s@#]+)(?:@(?<version>[^\s#]+))?(?<scope>\s+(?i:user|machine))?(?<suffix>\s*(?:#.*)?)$'
         } else {
             '^(?<indent>\s*)(?<name>@[^\s/@]+/[^\s@#]+|[^\s@#]+)(?:@[^\s#]+)?(?<suffix>\s*(?:#.*)?)$'
         }
@@ -44,8 +57,24 @@ function Update-OSyncManifestVersions {
         $suffix = $Matches['suffix']
         $extras = $Matches['extras']
         $key = if ($Category -eq 'pip') { ConvertTo-OSyncPep503Name -Name $name } else { $name.ToLowerInvariant() }
-        if (-not $versions.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$versions[$key])) { continue }
-        $pin = if ($Category -eq 'pip') { "$name$extras==$($versions[$key])" } else { "$name@$($versions[$key])" }
+
+        if ($Category -eq 'winget') {
+            $version = $Matches['version']
+            if ($versions.ContainsKey($key) -and -not [string]::IsNullOrWhiteSpace([string]$versions[$key])) {
+                $version = [string]$versions[$key]
+            }
+            $scope = ([string]$Matches['scope']).Trim().ToLowerInvariant()
+            if ($scopes.ContainsKey($key) -and -not [string]::IsNullOrWhiteSpace([string]$scopes[$key])) {
+                $scope = [string]$scopes[$key]
+            }
+            $pin = $name
+            if (-not [string]::IsNullOrWhiteSpace($version)) { $pin += "@$version" }
+            if (-not [string]::IsNullOrWhiteSpace($scope)) { $pin += " $scope" }
+        }
+        else {
+            if (-not $versions.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$versions[$key])) { continue }
+            $pin = if ($Category -eq 'pip') { "$name$extras==$($versions[$key])" } else { "$name@$($versions[$key])" }
+        }
         $line = "$indent$pin$suffix"
         if ($line -cne $parts[$i]) { $parts[$i] = $line; $updated++ }
     }
@@ -85,7 +114,7 @@ function Invoke-OSyncManifestRefresh {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             if (@(Read-OSyncNpmList -Path $path).Count -eq 0) { continue }
         }
-        Write-OSyncLog -Category 'export' -Level Info -Message "manifest refresh: '$Category' collecting installed $($target.Kind) versions for '$path'." -Config $Config | Out-Null
+        Write-OSyncLog -Category 'export' -Level Info -Message "manifest refresh: '$Category' collecting installed $($target.Kind) versions$(if ($target.Kind -eq 'winget') { '/scopes' }) for '$path'." -Config $Config | Out-Null
         $installed = switch ($target.Kind) {
             'winget' { Get-OSyncInstalledWinget }
             'pip' { Get-OSyncInstalledPip }

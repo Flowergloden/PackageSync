@@ -393,7 +393,7 @@ function Get-OSyncWingetInstalledScope {
     remote source. Failure of both paths remains unknown - never an inferred
     absence.
 
-    Live queries are authoritative (state 'scope' is diagnostic only).
+    This detector does not consult PakageSync state.
     -UserQueryResult / -MachineQueryResult are test seams: pass synthetic
     probe results to exercise the merge logic without a real winget. Supplying
     either seam also disables the local-catalog fallback for that call.
@@ -497,8 +497,8 @@ function Test-OSyncWingetNeedsMachineScopeRetry {
     once with MACHINE scope (the user-first escalation whitelist).
 
     .DESCRIPTION
-    Regular packages start user-first; only an explicit scope-error
-    whitelist may escalate the single retry to machine:
+    Only an explicit scope-error whitelist may escalate a failed user attempt
+    to one machine retry; a preferred machine attempt never falls back to user:
 
         ALL packages:
             -1978335216  0x8A150010  no applicable installer (the user-scope

@@ -34,6 +34,20 @@ Describe 'ManifestRefresh' {
         @(Get-ChildItem $TestDrive -Filter '*.bak-*').Count | Should -Be 1
     }
 
+    It 'refreshes winget versions and scopes without overwriting unknown or conflicting scopes' {
+        $original = "Vendor.App@1.0 user # keep`nVendor.Other@3 machine`nVendor.Ambiguous@1 user"
+        [IO.File]::WriteAllText($path, $original, (New-Object Text.UTF8Encoding($false)))
+        $installed = @(
+            [pscustomobject]@{ Id = 'Vendor.App'; Version = '2.0'; Scope = 'MACHINE' },
+            [pscustomobject]@{ Id = 'Vendor.Other'; Version = '4.0'; Scope = $null },
+            [pscustomobject]@{ Id = 'Vendor.Ambiguous'; Version = '2.0'; Scope = 'user' },
+            [pscustomobject]@{ Id = 'Vendor.Ambiguous'; Version = '2.0'; Scope = 'machine' }
+        )
+        $result = Update-OSyncManifestVersions -Path $path -Category winget -Installed $installed
+        $result.Updated | Should -Be 3
+        [IO.File]::ReadAllText($path) | Should -Be "Vendor.App@2.0 machine # keep`nVendor.Other@4.0 machine`nVendor.Ambiguous@2.0 user"
+    }
+
     It 'pins unpinned and scoped npm/bun entries without adding new packages' -ForEach @('npm', 'bun') {
         [IO.File]::WriteAllText($path, "@scope/demo@1.0`r`nplain`r`nmissing@4`r`n", (New-Object Text.UTF8Encoding($true)))
         $installed = @([pscustomobject]@{ Name = '@scope/demo'; Version = '2.0' }, [pscustomobject]@{ Name = 'plain'; Version = '3' })

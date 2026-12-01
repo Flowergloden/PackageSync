@@ -9,10 +9,10 @@
     - httpPort / verdaccioPort / npm.aVerdaccioPort are integers 1..65535,
     - categories.{winget,pip,npm,dotfiles} are booleans,
     - winget.architecture in {x64,x86,arm64},
-      (winget.scope is NO LONGER a config key: the regular-package scope
-      policy is fixed user-first with a whitelisted machine retry, and the
-      runtime bootstrap is fixed machine - see the winget-user-first-scope-
-      migration change. The key is tolerated in old configs but never read.)
+      (winget.scope is NO LONGER a config key: regular packages prefer the
+      A-side installed scope carried by the delivered package list, with a
+      user-first fallback for legacy unscoped entries. Runtime bootstrap is
+      fixed machine. The key is tolerated in old configs but never read.)
     - pip.downloadArgs is a non-empty array,
   and enforces the cross-field rule:
     categories.pip OR categories.npm enabled => categories.winget MUST be
@@ -126,9 +126,9 @@ function Get-OSyncConfig {
     Assert-OPort -Value $config.npm.aVerdaccioPort -Key 'npm.aVerdaccioPort'
 
     # --- winget settings ---
-    # winget.scope is deliberately NOT validated (and not required): the
-    # preferred-scope concept was removed - regular packages are user-first
-    # and the runtime bootstrap is machine. Old locally-owned B configs may
+    # winget.scope is deliberately NOT validated (and not required): regular
+    # packages use the per-entry A-side scope and the runtime bootstrap is
+    # machine. Old locally-owned B configs may
     # still carry the key; ConvertFrom-Json leaves it on the object where it
     # is simply never read (tolerated, never enforced).
     if ($config.winget.architecture -notin @('x64', 'x86', 'arm64')) {
