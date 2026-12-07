@@ -29,22 +29,15 @@
           unparseable -> whole round skipped (Metis B2). exportedAtUtc is the
           generation id. Payload bytes/SHA256 are checked after the local copy.
           A non-WhatIf round whose current generation is already applied for
-          every enabled category, with bootstrap complete, no runtime drift,
-          and every state-recorded winget package still installed, skips the
-          manifest check too because it consumes no repo payload. Any uncertainty
-          falls back to the manifest trust-root check.
-      [2] Bootstrap self-heal: when state.bootstrapped != true (needs the
-          runtime payload - chezmoi.exe/tools - Momus r4-M2) OR the runtime
-          content hashes (runtimeWingetHash / runtimeFilesHash) drifted vs
-          system-state (runtime version upgrades, Oracle r5-m1) -> run
-          Invoke-OSyncBootstrap (idempotent upgrade path). -SkipRuntime
-          suppresses ONLY the drift half of that trigger: the drifted
-          runtime payload is not reinstalled and the round applies normally
-          (Warning logged). A never-bootstrapped machine always bootstraps
-          regardless of -SkipRuntime (no Python/Node/Verdaccio -> it could
-          not apply anything). A failed bootstrap skips the whole round
-          (retry next cycle). The SYSTEM auto path is a safety net only -
-          QA does not cover the full chain (Momus m4). dotfiles mode:
+          every enabled category and whose required runtime commands all exit
+          zero skips the manifest check too because it consumes no repo payload.
+          Any uncertainty falls back to the manifest trust-root check.
+      [2] Runtime health: execute the required Python/Node/Verdaccio commands
+          (and Bun when its payload is present). Only a non-zero/unstartable
+          command triggers Invoke-OSyncBootstrap. Payload versions, hashes and
+          state.bootstrapped are not consulted. A failed bootstrap skips the
+          whole round (retry next cycle). The SYSTEM auto path is a safety net
+          only - QA does not cover the full chain (Momus m4). dotfiles mode:
           unbootstrapped -> skip + log (Oracle m11).
       [3] Content-aware work copy: each enabled category independently resolves
           its lastApplied verified baseline. Content-equivalent categories are
@@ -71,8 +64,7 @@
       Refresh source: the VERIFIED generation built this round (never
       unverified/partially-synced repo content lands into the live tool
       copy). When the round built no generation (nothing pending), refresh
-      is skipped - tool-only changes are covered by the bootstrap drift
-      path (runtime\files.json includes runtime\tool\).
+      is skipped until a later generation contains category work.
       -WhatIf (Metis m3): read-only index + state plus winget installation
       presence queries; per-category "would install/update" report; no
       services, no copies, no file changes, no
@@ -199,30 +191,89 @@ function Get-OSyncApplyEnabledCategories {
     return $enabled
 }
 
-function Test-OSyncRuntimeDrift {
-    <#
-      True when the current runtime payload (runtime-winget.txt and the
-      runtime files.json) differs from the hashes recorded at bootstrap time
-      (state.runtimeWingetHash / runtimeFilesHash). A drift means the runtime
-      toolchain changed (Verdaccio/chezmoi/tool version upgrades) and the
-      packages task must re-run the bootstrap ③④ upgrade path (Oracle r5-m1).
-    #>
+function Test-OSyncRuntimeCommand {
     [CmdletBinding()]
     [OutputType([bool])]
     param(
-        [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [Parameter(Mandatory = $true)][AllowNull()]$State
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $false)][string[]]$Arguments = @('--version')
     )
-    $drift = $false
+
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $Path @Arguments 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+    finally {
+        $ErrorActionPreference = $oldEap
+    }
+}
+
+function Resolve-OSyncRuntimeExecutable {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$FileName)
+
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if ([string]::IsNullOrWhiteSpace($machinePath)) { return $null }
+    foreach ($dir in ($machinePath -split ';')) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        $candidate = Join-Path $dir.Trim() $FileName
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+function Test-OSyncRuntimeHealth {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+
     $runtimeTxt = Join-Path $RepoRoot 'runtime\runtime-winget.txt'
+    $entries = @()
     if (Test-Path -LiteralPath $runtimeTxt -PathType Leaf) {
-        if ([string]$State.runtimeWingetHash -ne (Get-OSyncFileSha256 -Path $runtimeTxt)) { $drift = $true }
+        $entries = @(Read-OSyncWingetList -Path $runtimeTxt)
     }
-    $runtimeFiles = Join-Path $RepoRoot 'runtime\files.json'
-    if (Test-Path -LiteralPath $runtimeFiles -PathType Leaf) {
-        if ([string]$State.runtimeFilesHash -ne (Get-OSyncFileSha256 -Path $runtimeFiles)) { $drift = $true }
+    $entryIds = @($entries | ForEach-Object { $_.Id.ToLowerInvariant() })
+    $needsPython = [bool]$Config.categories.pip -or @($entryIds | Where-Object { $_ -like 'python.python*' }).Count -gt 0
+    $needsNode = [bool]$Config.categories.npm -or @($entryIds | Where-Object { $_ -like 'openjs.nodejs*' }).Count -gt 0
+    $missing = New-Object System.Collections.Generic.List[string]
+    $nodeExe = $null
+
+    if ($needsPython) {
+        $pythonExe = Resolve-OSyncRuntimeExecutable -FileName 'python.exe'
+        if ($null -eq $pythonExe -or -not (Test-OSyncRuntimeCommand -Path $pythonExe)) {
+            $missing.Add('python.exe')
+        }
     }
-    return $drift
+    if ($needsNode) {
+        $nodeExe = Resolve-OSyncRuntimeExecutable -FileName 'node.exe'
+        if ($null -eq $nodeExe -or -not (Test-OSyncRuntimeCommand -Path $nodeExe)) {
+            $missing.Add('node.exe')
+            $nodeExe = $null
+        }
+    }
+    if ([bool]$Config.categories.npm -and $null -ne $nodeExe) {
+        $verdaccioBin = Join-Path (Join-Path ([string]$Config.stateDir) 'verdaccio-bin') 'node_modules\verdaccio\bin\verdaccio'
+        if (-not (Test-OSyncRuntimeCommand -Path $nodeExe -Arguments @($verdaccioBin, '--version'))) {
+            $missing.Add('verdaccio')
+        }
+    }
+
+    $bunPayload = Join-Path $RepoRoot 'runtime\bun\bun.exe'
+    if (Test-Path -LiteralPath $bunPayload -PathType Leaf) {
+        $bunExe = Join-Path (Join-Path ([string]$Config.stateDir) 'bun') 'bun.exe'
+        if (-not (Test-OSyncRuntimeCommand -Path $bunExe)) {
+            $missing.Add('bun.exe')
+        }
+    }
+
+    return [pscustomobject]@{ Ok = ($missing.Count -eq 0); Missing = @($missing) }
 }
 
 function New-OApplyTransferStats {
@@ -799,12 +850,13 @@ function Get-OApplyAlreadyAppliedGeneration {
         Assert-OExportedAtUtc -ExportedAtUtc $exportedAtUtc
 
         $systemState = Get-OSyncState -Category 'winget' -Config $Config
-        if ($true -ne $systemState.bootstrapped) { return $null }
         if ($Mode -eq 'packages') {
-            if (Test-OSyncRuntimeDrift -RepoRoot $RepoRoot -State $systemState) { return $null }
+            $runtimeHealth = Test-OSyncRuntimeHealth -RepoRoot $RepoRoot -Config $Config
+            if (-not $runtimeHealth.Ok) { return $null }
             $categories = @(Get-OSyncApplyEnabledCategories -Config $Config)
         }
         else {
+            if ($true -ne $systemState.bootstrapped) { return $null }
             $categories = @('dotfiles')
         }
         foreach ($cat in $categories) {
@@ -827,7 +879,7 @@ function Complete-OApplyNoPendingRound {
     $Result.outcome = 'skipped'
     $Result.skipReason = 'nothing pending - all enabled categories are already applied or content-equivalent to their verified baselines (repository generation ' + $ExportedAtUtc + ').'
     Write-OSyncLog -Category 'apply' -Level Info -Message "round skipped: $($Result.skipReason)" -Config $Config | Out-Null
-    $Result.refreshSkippedReason = 'no generation built this round (nothing pending) - tool-only changes are covered by the bootstrap drift path.'
+    $Result.refreshSkippedReason = 'no generation built this round (nothing pending).'
     $cleanupSw = [System.Diagnostics.Stopwatch]::StartNew()
     Write-OSyncLog -Category 'apply' -Level Info -Message 'packages round: no-pending work cleanup starting.' -Config $Config | Out-Null
     $Result.cleaned = (Invoke-OSyncApplyWorkCleanup -StateDir ([string]$Config.stateDir) -Keep 2)
@@ -854,10 +906,8 @@ function Invoke-OSyncApply {
         # Scheduled-task semantics: never prompt and never run a
         # UAC-dependent path.
         [switch]$NonInteractive,
-        # Suppresses ONLY the runtime-drift-triggered bootstrap self-heal in
-        # the packages round (see Invoke-OSyncApplyPackagesRound). A machine
-        # that never bootstrapped is unaffected and still bootstraps - it has
-        # no Python/Node/Verdaccio and could not apply anything otherwise.
+        # Compatibility parameter: content drift no longer triggers bootstrap.
+        # Non-runnable runtime commands are always repaired.
         [switch]$SkipRuntime,
         # QA seams (production uses the defaults): a QA run must use clearly
         # temp-named scheduled tasks so the A-side task store is never
@@ -995,8 +1045,7 @@ function Invoke-OSyncApplyPackagesRound {
         [switch]$WhatIf,
         # Scheduled-task semantics: never prompt; UAC-dependent paths refuse.
         [switch]$NonInteractive,
-        # Suppresses ONLY the drift-triggered bootstrap self-heal (the
-        # never-bootstrapped trigger below is unconditional).
+        # Compatibility parameter: only runtime command health controls repair.
         [switch]$SkipRuntime,
         [Parameter(Mandatory = $false)][string]$VerdaccioTaskName = 'PakageSync-Verdaccio',
         [Parameter(Mandatory = $false)][string]$WingetSettingsTaskName = 'PakageSync-WingetSettings-OneShot',
@@ -1005,29 +1054,22 @@ function Invoke-OSyncApplyPackagesRound {
     $stateDir = [string]$Config.stateDir
     $enabled = @(Get-OSyncApplyEnabledCategories -Config $Config)
 
-    # [2] Bootstrap self-heal (packages/SYSTEM only - Oracle m11 / Momus m4).
+    # [2] Runtime health (packages/SYSTEM only). Payload versions, hashes and
+    # the bootstrapped marker do not participate: a runnable runtime is left alone.
     $bootstrapCheckSw = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-OSyncLog -Category 'apply' -Level Info -Message 'packages round: state read and runtime drift check starting.' -Config $Config | Out-Null
-    $state = Get-OSyncState -Category 'winget' -Config $Config
-    $bootstrapped = ($true -eq $state.bootstrapped)
+    Write-OSyncLog -Category 'apply' -Level Info -Message 'packages round: runtime command health check starting.' -Config $Config | Out-Null
+    $runtimeHealth = Test-OSyncRuntimeHealth -RepoRoot $RepoRoot -Config $Config
+    $bootstrapped = $runtimeHealth.Ok
     $result.bootstrapped = $bootstrapped
-    $drift = $false
-    if ($bootstrapped) {
-        try { $drift = Test-OSyncRuntimeDrift -RepoRoot $RepoRoot -State $state } catch { $drift = $false }
-    }
-    # -SkipRuntime suppresses ONLY the drift half of the trigger: a machine
-    # that never bootstrapped has no Python/Node/Verdaccio and must still
-    # bootstrap (the switch is an operator opt-out of reinstalling a drifted
-    # runtime payload, not of the initial bootstrap).
-    $needBootstrap = (-not $bootstrapped) -or ($drift -and -not $SkipRuntime)
+    $needBootstrap = -not $runtimeHealth.Ok
     $bootstrapCheckSw.Stop()
     Write-OSyncLog -Category 'apply' -Level Info `
-        -Message ("packages round: state read and runtime drift check completed (bootstrapped={0}, runtimeDrift={1}, needBootstrap={2}, elapsed={3}s)." -f $bootstrapped, $drift, $needBootstrap, [Math]::Round($bootstrapCheckSw.Elapsed.TotalSeconds, 2)) `
-        -Data @{ bootstrapped = $bootstrapped; drift = $drift; needBootstrap = $needBootstrap; elapsedSeconds = [Math]::Round($bootstrapCheckSw.Elapsed.TotalSeconds, 2) } -Config $Config | Out-Null
+        -Message ("packages round: runtime command health check completed (runnable={0}, missing='{1}', needBootstrap={2}, elapsed={3}s)." -f $runtimeHealth.Ok, ($runtimeHealth.Missing -join ','), $needBootstrap, [Math]::Round($bootstrapCheckSw.Elapsed.TotalSeconds, 2)) `
+        -Data @{ runnable = $runtimeHealth.Ok; missing = @($runtimeHealth.Missing); needBootstrap = $needBootstrap; elapsedSeconds = [Math]::Round($bootstrapCheckSw.Elapsed.TotalSeconds, 2) } -Config $Config | Out-Null
     if (-not $WhatIf -and $needBootstrap) {
         Write-OSyncLog -Category 'apply' -Level Info `
-            -Message ("packages round: bootstrap self-heal triggered (bootstrapped={0}, runtimeDrift={1})." -f $bootstrapped, $drift) `
-            -Data @{ bootstrapped = $bootstrapped; drift = $drift } -Config $Config | Out-Null
+            -Message ("packages round: bootstrap triggered because runtime command(s) are not runnable: {0}." -f ($runtimeHealth.Missing -join ', ')) `
+            -Data @{ missing = @($runtimeHealth.Missing) } -Config $Config | Out-Null
         $bootResult = Invoke-OSyncBootstrap -Config $Config `
             -VerdaccioTaskName $VerdaccioTaskName -WingetSettingsTaskName $WingetSettingsTaskName
         $result.bootstrapRan = $true
@@ -1041,16 +1083,7 @@ function Invoke-OSyncApplyPackagesRound {
         }
         $bootstrapped = $true
         $result.bootstrapped = $true
-        # Re-read the state (the bootstrap re-recorded the runtime hashes).
-        $state = Get-OSyncState -Category 'winget' -Config $Config
         Write-OSyncLog -Category 'apply' -Level Info -Message 'packages round: bootstrap self-heal SUCCEEDED.' -Config $Config | Out-Null
-    }
-    elseif (-not $WhatIf -and $drift -and $SkipRuntime) {
-        # Drift is real but the operator suppressed the self-heal: the round
-        # continues with the currently installed runtime (no bootstrapRan).
-        Write-OSyncLog -Category 'apply' -Level Warning `
-            -Message 'runtime drift detected but bootstrap self-heal suppressed by -SkipRuntime.' `
-            -Data @{ bootstrapped = $bootstrapped; drift = $true } -Config $Config | Out-Null
     }
 
     # [3] Pending judgment across ALL enabled categories (Momus r5-m2): the

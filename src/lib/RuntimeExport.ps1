@@ -427,6 +427,14 @@ function Invoke-OSyncRuntimeWingetExport {
     $arch = [string]$Config.winget.architecture
     $httpBind = [string]$Config.httpBind
     $httpPort = [int]$Config.httpPort
+    # Optional explicit proxy for `winget download` (same contract as
+    # WingetExport.ps1): winget's downloaders ignore the per-user PAC
+    # script, so runtime payloads on ISV hosts need it too.
+    $wingetProxy = ''
+    if ($null -ne $Config.winget -and $Config.winget.PSObject.Properties['proxy'] -and
+        -not [string]::IsNullOrWhiteSpace([string]$Config.winget.proxy)) {
+        $wingetProxy = ([string]$Config.winget.proxy).Trim()
+    }
 
     $ok = @()
     $failed = @()
@@ -452,9 +460,12 @@ function Invoke-OSyncRuntimeWingetExport {
             '--architecture', $arch,
             '--accept-package-agreements',
             '--accept-source-agreements',
-            '--disable-interactivity',
-            '--download-directory', ('"{0}"' -f $pkgDir)
+            '--disable-interactivity'
         )
+        if (-not [string]::IsNullOrWhiteSpace($wingetProxy)) {
+            $downloadArgs += @('--proxy', $wingetProxy)
+        }
+        $downloadArgs += @('--download-directory', ('"{0}"' -f $pkgDir))
 
         # Write-OSyncLog RETURNS the JSONL path - pipe to Out-Null so the
         # export report object is the ONLY thing this function emits.

@@ -55,7 +55,7 @@ Describe 'README.md mandatory sections (plan todo 19)' {
             'L7. 端口 8788/4873/4874 为双端一致常量',
             'L8. B 端 `C:\PakageSync\config` 归本地所有',
             'L9. chezmoi 首轮语义',
-            'L10. 升级运行时钉版后 B 须手动重跑 bootstrap',
+            'L10. runtime 升级与修复分离',
             'L11. App Installer 安装链已移除（2026-09 决策）',
             'L12. B 端首次引导必须先手工复制 runtime\tool',
             'L13. SYSTEM 自愈 bootstrap 路径未经完整 QA',

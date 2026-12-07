@@ -117,9 +117,9 @@
 - **THEN** winget 可使用文件级 delta
 - **AND** npm 仍以完整存储快照进入其工作副本
 
-#### Scenario: runtime 因漂移需要交付
+#### Scenario: runtime 不可运行需要交付
 
-- **WHEN** 当前 runtime 内容相对 B 状态发生漂移
+- **WHEN** B 端所需 runtime 命令无法启动或退出非零
 - **THEN** 系统将 bootstrap 所需 runtime 和相关 winget 内容纳入工作副本计划
 - **AND** 不因普通 winget delta 筛选而遗漏 runtime winget 包
 

@@ -89,6 +89,75 @@ function Update-OSyncManifestVersions {
     return [pscustomobject]@{ Changed = ($updated -gt 0); Updated = $updated; BackupPath = $backupPath }
 }
 
+function Get-OSyncLatestWingetVersion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [Parameter(Mandatory = $false)][string]$WingetExePath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($WingetExePath)) {
+        $WingetExePath = Resolve-OSyncWingetExePath
+    }
+    if ([string]::IsNullOrWhiteSpace($WingetExePath)) {
+        throw "Get-OSyncLatestWingetVersion: winget.exe not found while resolving the latest version of '$Id'."
+    }
+
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = (& $WingetExePath show --id $Id -e --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+        $exitCode = $LASTEXITCODE
+    }
+    catch {
+        throw "Get-OSyncLatestWingetVersion: winget show failed for '$Id': $($_.Exception.Message)"
+    }
+    finally {
+        $ErrorActionPreference = $oldEap
+    }
+    if ($exitCode -ne 0) {
+        throw "Get-OSyncLatestWingetVersion: winget show failed for '$Id' with exit code $exitCode."
+    }
+
+    $match = [regex]::Match($output, '(?m)^\s*[^:\r\n：]+[:：]\s*(?<version>\d[^\s]*)\s*$')
+    if (-not $match.Success) {
+        throw "Get-OSyncLatestWingetVersion: could not parse the latest version of '$Id' from winget show output."
+    }
+    return $match.Groups['version'].Value.Trim()
+}
+
+function Resolve-OSyncRuntimeWingetVersions {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][array]$Installed
+    )
+
+    $entries = @(Read-OSyncWingetList -Path $Path)
+    $versions = @{}
+    foreach ($package in $Installed) {
+        $id = [string]$package.Id
+        $version = [string]$package.Version
+        if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($version) -or
+            $version -match '[\s@#;]' -or $version -eq 'unknown') { continue }
+        $key = $id.ToLowerInvariant()
+        if ($versions.ContainsKey($key) -and $versions[$key] -ne $version) { $versions[$key] = $null }
+        else { $versions[$key] = $version }
+    }
+
+    $resolved = @()
+    foreach ($entry in $entries) {
+        $key = $entry.Id.ToLowerInvariant()
+        $version = $null
+        if ($versions.ContainsKey($key)) { $version = [string]$versions[$key] }
+        if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = Get-OSyncLatestWingetVersion -Id $entry.Id
+        }
+        $resolved += [pscustomobject]@{ Id = $entry.Id; Version = $version }
+    }
+    return $resolved
+}
+
 function Invoke-OSyncManifestRefresh {
     [CmdletBinding()]
     param(
@@ -120,6 +189,10 @@ function Invoke-OSyncManifestRefresh {
             'pip' { Get-OSyncInstalledPip }
             'npm' { Get-OSyncInstalledNpm }
             'bun' { Get-OSyncInstalledBun }
+        }
+        if ($Category -eq 'runtime') {
+            Write-OSyncLog -Category 'export' -Level Info -Message "manifest refresh: resolving latest winget versions for runtime entries without a usable A-side installed version." -Config $Config | Out-Null
+            $installed = @(Resolve-OSyncRuntimeWingetVersions -Path $path -Installed @($installed))
         }
         $result = Update-OSyncManifestVersions -Path $path -Category $target.Kind -Installed @($installed)
         Write-OSyncLog -Category 'export' -Level Info -Message "manifest refresh: '$path' updated $($result.Updated) entries (backup '$($result.BackupPath)')." -Config $Config | Out-Null

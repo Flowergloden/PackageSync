@@ -28,12 +28,11 @@
   work copy / apply / self-refresh / cleanup happens (the log directory is
   created as an operational artifact - same convention as the bootstrap).
 
-  -SkipRuntime suppresses ONLY the runtime-drift-triggered bootstrap
-  self-heal in the packages round: a drifted runtime payload
-  (runtimeWingetHash / runtimeFilesHash vs system-state) is not reinstalled
-  this round, the categories still apply. A machine that never bootstrapped
-  is unaffected and always bootstraps (it has no Python/Node/Verdaccio and
-  could not apply anything otherwise).
+  Runtime bootstrap is driven only by command health: the required B-side
+  Python/Node/Verdaccio commands (and Bun when delivered) must start and exit
+  zero. Package versions, payload hashes and state.bootstrapped do not trigger
+  reinstallation. -SkipRuntime is retained for command-line compatibility;
+  it does not suppress repair of a non-runnable runtime.
 
   -NonInteractive marks the round as scheduled-task semantics: no
   UAC-dependent path runs. The packages scheduled task sets it explicitly.
@@ -59,8 +58,7 @@ param(
     [Parameter(Mandatory = $false)]
     [switch]$NonInteractive,
 
-    # Suppresses ONLY the runtime-drift-triggered bootstrap self-heal (a
-    # never-bootstrapped machine still bootstraps - see Invoke-OSyncApply).
+    # Compatibility switch; runtime repair depends only on command health.
     [Parameter(Mandatory = $false)]
     [switch]$SkipRuntime,
 

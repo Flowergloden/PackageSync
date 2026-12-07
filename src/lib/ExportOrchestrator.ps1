@@ -14,7 +14,9 @@
        enabled categories - a missing tool is an explicit error BEFORE any
        staging work (Oracle m7). Refresh the enabled package manifests
        from locally installed versions without prompting; also refresh the
-       runtime whitelist unless -SkipRuntime reuses the published payload.
+       runtime whitelist from A-side installed versions, resolving the current
+       latest winget version for entries not installed on A, unless
+       -SkipRuntime reuses the published payload.
     3. Creates <stagingRoot>\<yyyyMMddTHHmmssZ>\ - the same ISO8601-basic
        format and source ([datetime]::UtcNow) as the index exportedAtUtc
        (Oracle r7-2).

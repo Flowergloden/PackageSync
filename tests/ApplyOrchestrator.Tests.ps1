@@ -154,6 +154,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         # C:\PakageSync landing (the dedicated self-refresh describe covers
         # the real functions on a $TestDrive path).
         Mock Test-OSyncLandingReadyForRefresh { $false }
+        Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $true; Missing = @() } }
         $script:ApplyCalls = @()
         Mock Invoke-OSyncWingetApply { param($WorkDir, $Config) $script:ApplyCalls += "winget:$WorkDir"; return [pscustomobject]@{ status = 'ok'; category = 'winget' } }
         Mock Invoke-OSyncPipApply { param($WorkDir, $Config) $script:ApplyCalls += "pip:$WorkDir"; return [pscustomobject]@{ status = 'ok'; category = 'pip' } }
@@ -603,16 +604,19 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
 
     BeforeEach {
         Mock Test-OSyncLandingReadyForRefresh { $false }
+        Mock Resolve-OSyncRuntimeExecutable { return 'C:\fake\runtime.exe' }
+        Mock Test-OSyncRuntimeCommand { $true } -ParameterFilter { $Path -eq 'C:\fake\runtime.exe' }
         Mock Invoke-OSyncWingetApply { param($WorkDir, $Config) return [pscustomobject]@{ status = 'ok' } }
         Mock Invoke-OSyncPipApply { param($WorkDir, $Config) return [pscustomobject]@{ status = 'ok' } }
         Mock Invoke-OSyncNpmApply { param($WorkDir, $Config, $VerdaccioTaskName) return [pscustomobject]@{ status = 'ok' } }
     }
 
-    It 'runs the bootstrap when unbootstrapped, then proceeds' {
+    It 'runs the bootstrap when runtime commands are not runnable, then proceeds' {
         $repo = Join-Path $TestDrive 'b1'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb1'
         $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
         Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $true; Error = $null } }
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
@@ -628,6 +632,7 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb2'
         $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
         Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $false; Error = 'boom' } }
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
@@ -637,27 +642,24 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         $result.bootstrapped | Should -Be $false
     }
 
-    It 're-runs the bootstrap on runtime content drift (upgrade path)' {
+    It 'does not re-run bootstrap for content drift or a missing state marker when runtime commands are runnable' {
         $repo = Join-Path $TestDrive 'b3'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb3'
         $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
-        # Seed bootstrapped with the CURRENT hashes...
-        $null = Set-OSyncBootstrapComplete -Config $cfg -Bw $repo
-        # ...then change the runtime content and re-publish the trust root
-        # (integrity stays OK, but the runtime hashes now drift vs state).
-        [System.IO.File]::WriteAllText((Join-Path $repo 'runtime\runtime-winget.txt'), "Python.Python.3.12@3.12.10`r`n# new`r`n")
+        [System.IO.File]::WriteAllText((Join-Path $repo 'runtime\runtime-winget.txt'), "Python.Python.3.12@99.0.0`r`n# different content`r`n")
         $null = New-OSyncFilesManifest -Dir (Join-Path $repo 'runtime')
         $null = Publish-OSyncIndex -StagingDir $repo
-        Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $true; Error = $null } }
+        Mock Invoke-OSyncBootstrap { throw 'bootstrap must not run when runtime commands are runnable' }
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
 
-        $result.bootstrapRan | Should -Be $true
+        $result.bootstrapRan | Should -Be $false
+        $result.bootstrapped | Should -Be $true
         $result.outcome | Should -Be 'ok'
     }
 
-    It 'does not bypass full integrity for runtime drift in an already-applied generation' {
+    It 'does not bypass full integrity for an already-applied generation when runtime is not runnable' {
         $repo = Join-Path $TestDrive 'b3-noop-drift'
         $null = & $script:NewRepo $repo
         $index = [System.IO.File]::ReadAllText((Join-Path $repo 'index.json')) | ConvertFrom-Json
@@ -669,11 +671,12 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
             $null = Set-OSyncLastApplied -Category $cat -ExportedAtUtc $ts -Config $cfg
         }
         [System.IO.File]::WriteAllText((Join-Path $repo 'runtime\runtime-winget.txt'), "drifted`r`n")
-        Mock Test-OSyncRepoIntegrity { throw 'full integrity required for runtime drift' }
+        Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
+        Mock Test-OSyncRepoIntegrity { throw 'full integrity required for runtime repair' }
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
 
-        $result.skipReason | Should -BeLike '*full integrity required for runtime drift*'
+        $result.skipReason | Should -BeLike '*full integrity required for runtime repair*'
         $result.bootstrapRan | Should -Be $false
         Should -Invoke Test-OSyncRepoIntegrity -Times 1 -Exactly
     }
@@ -692,40 +695,13 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'work')) | Should -Be $false
     }
 
-    Context 'SkipRuntime suppresses drift-triggered self-heal' {
-        It 'does not bootstrap on drift when -SkipRuntime is set (round proceeds)' {
-            $repo = Join-Path $TestDrive 'b5'
-            $null = & $script:NewRepo $repo
-            $stateDir = Join-Path $TestDrive 'sb5'
-            $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
-            # Seed bootstrapped with the CURRENT hashes...
-            $null = Set-OSyncBootstrapComplete -Config $cfg -Bw $repo
-            # ...then change the runtime content and re-publish the trust root
-            # (integrity stays OK, but the runtime hashes now drift vs state).
-            [System.IO.File]::WriteAllText((Join-Path $repo 'runtime\runtime-winget.txt'), "Python.Python.3.12@3.12.10`r`n# new`r`n")
-            $null = New-OSyncFilesManifest -Dir (Join-Path $repo 'runtime')
-            $null = Publish-OSyncIndex -StagingDir $repo
-            # Prove the setup really produces drift - otherwise the test would
-            # pass trivially (no drift = no trigger regardless of the switch).
-            $state = Get-OSyncState -Category 'winget' -Config $cfg
-            (Test-OSyncRuntimeDrift -RepoRoot $repo -State $state) | Should -Be $true
-            # Drift alone must not trigger the self-heal: the throwing mock
-            # fails the test if the suppressed path is taken.
-            Mock Invoke-OSyncBootstrap { throw 'bootstrap must not run with -SkipRuntime (drift path)' }
-
-            $result = Invoke-OSyncApply -Config $cfg -Category @('winget') -SkipRuntime
-
-            $result.bootstrapRan | Should -Be $false
-            $result.bootstrapped | Should -Be $true
-            $result.outcome | Should -Be 'ok'
-            $result.categories['winget'].status | Should -Be 'ok'
-        }
-
-        It 'still bootstraps a never-bootstrapped machine with -SkipRuntime' {
+    Context 'runtime command health' {
+        It 'still bootstraps non-runnable runtime commands with -SkipRuntime' {
             $repo = Join-Path $TestDrive 'b6'
             $null = & $script:NewRepo $repo
             $stateDir = Join-Path $TestDrive 'sb6'
             $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+            Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
             Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $true; Error = $null } }
 
             $result = Invoke-OSyncApply -Config $cfg -Category @('winget') -SkipRuntime
@@ -736,9 +712,35 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
             $result.categories['winget'].status | Should -Be 'ok'
         }
 
-        # The drift-WITHOUT--SkipRuntime regression guard already exists as the
-        # It 're-runs the bootstrap on runtime content drift (upgrade path)'
-        # above - intentionally NOT duplicated here.
+        It 'accepts any command output when the runtime probe exits zero' {
+            $command = Join-Path $TestDrive 'runtime-ok.cmd'
+            [System.IO.File]::WriteAllText($command, "@echo off`r`necho unrelated-output`r`nexit /b 0`r`n", [System.Text.Encoding]::ASCII)
+
+            (Test-OSyncRuntimeCommand -Path $command) | Should -BeTrue
+        }
+
+        It 'rejects a runtime probe with a non-zero exit code' {
+            $command = Join-Path $TestDrive 'runtime-fail.cmd'
+            [System.IO.File]::WriteAllText($command, "@echo off`r`necho Python 3.12.10`r`nexit /b 1`r`n", [System.Text.Encoding]::ASCII)
+
+            (Test-OSyncRuntimeCommand -Path $command) | Should -BeFalse
+        }
+
+        It 'health does not read state or compare payload versions and hashes' {
+            $repo = Join-Path $TestDrive 'health-repo'
+            $null = & $script:NewRepo $repo
+            $cfg = & $script:NewConfig (Join-Path $TestDrive 'health-state') @{ repoRoot = $repo }
+            $cfg.categories.npm = $false
+            Mock Get-OSyncState { throw 'runtime health must not read state' }
+            Mock Get-OSyncFileSha256 { throw 'runtime health must not hash payloads' }
+            Mock Resolve-OSyncRuntimeExecutable { return 'C:\fake\python.exe' }
+            Mock Test-OSyncRuntimeCommand { $true }
+
+            $health = Test-OSyncRuntimeHealth -Config $cfg -RepoRoot $repo
+
+            $health.Ok | Should -BeTrue
+            $health.Missing.Count | Should -Be 0
+        }
     }
 }
 
@@ -1076,7 +1078,7 @@ Describe 'Invoke-OfflineApply entry: apply.lock behavior' {
             New-Item -ItemType Directory -Path $Root -Force | Out-Null
             $rt = Join-Path $Root 'runtime'
             New-Item -ItemType Directory -Path $rt -Force | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $rt 'runtime-winget.txt'), "Python.Python.3.12@3.12.10`r`n", (New-Object System.Text.UTF8Encoding($true)))
+            [System.IO.File]::WriteAllText((Join-Path $rt 'runtime-winget.txt'), "# no runtime commands required by this entry fixture`r`n", (New-Object System.Text.UTF8Encoding($true)))
             $null = New-OSyncFilesManifest -Dir $rt
             $wg = Join-Path $Root 'winget'
             New-Item -ItemType Directory -Path (Join-Path $wg '7zip.7zip') -Force | Out-Null
@@ -1099,6 +1101,8 @@ Describe 'Invoke-OfflineApply entry: apply.lock behavior' {
             $obj.httpPort = 8790
             $obj.verdaccioPort = 4901
             $obj.npm.aVerdaccioPort = 4902
+            $obj.categories.pip = $false
+            $obj.categories.npm = $false
             $json = $obj | ConvertTo-Json -Depth 20
             [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($true)))
         }
@@ -1232,6 +1236,7 @@ Describe 'ApplyOrchestrator: content-aware delta work copies' {
 
     BeforeEach {
         Mock Test-OSyncLandingReadyForRefresh { $false } -ModuleName OfflineSync
+        Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $true; Missing = @() } } -ModuleName OfflineSync
         $script:DeltaApplyCalls = @()
         Mock Invoke-OSyncWingetApply { $script:DeltaApplyCalls += 'winget'; return [pscustomobject]@{ status = 'ok' } } -ModuleName OfflineSync
         Mock Invoke-OSyncPipApply { $script:DeltaApplyCalls += 'pip'; return [pscustomobject]@{ status = 'ok' } } -ModuleName OfflineSync

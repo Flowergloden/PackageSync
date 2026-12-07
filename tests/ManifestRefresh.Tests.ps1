@@ -116,8 +116,29 @@ Describe 'ManifestRefresh' {
         [IO.File]::WriteAllText($path, 'Vendor.App@1.0')
         $config = [pscustomobject]@{ toolRoot = "$TestDrive"; paths = @{ runtimeWhitelist = $path } }
         $config = $config | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        Mock Get-OSyncLatestWingetVersion { '9.9.9' }
         Invoke-OSyncManifestRefresh -Config $config -Category runtime
         [IO.File]::ReadAllText($path) | Should -Be 'Vendor.App@2.0'
+        Should -Invoke Get-OSyncLatestWingetVersion -Times 0 -Exactly
+    }
+
+    It 'resolves the current latest version for runtime entries not installed on A' {
+        [IO.File]::WriteAllText($path, "Vendor.App@1.0`nVendor.Latest@0.1")
+        $config = [pscustomobject]@{ toolRoot = "$TestDrive"; paths = @{ runtimeWhitelist = $path } }
+        $config = $config | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        Mock Get-OSyncLatestWingetVersion { param($Id) if ($Id -eq 'Vendor.Latest') { return '7.8.9' } return '0.0.0' }
+
+        Invoke-OSyncManifestRefresh -Config $config -Category runtime
+
+        [IO.File]::ReadAllText($path) | Should -Be "Vendor.App@2.0`nVendor.Latest@7.8.9"
+        Should -Invoke Get-OSyncLatestWingetVersion -Times 1 -Exactly -ParameterFilter { $Id -eq 'Vendor.Latest' }
+    }
+
+    It 'parses a localized-style numeric version line from winget show output' {
+        $winget = Join-Path $TestDrive 'winget-show.cmd'
+        [IO.File]::WriteAllText($winget, "@echo off`r`necho Found Vendor.Latest [Vendor.Latest]`r`necho Version: 8.7.6`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+
+        (Get-OSyncLatestWingetVersion -Id 'Vendor.Latest' -WingetExePath $winget) | Should -Be '8.7.6'
     }
 
     It 'propagates collection failures without rewriting the existing manifest' {

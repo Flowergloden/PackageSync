@@ -1006,6 +1006,14 @@ function Export-OSyncWinget {
     $arch = [string]$Config.winget.architecture
     $httpBind = [string]$Config.httpBind
     $httpPort = [int]$Config.httpPort
+    # Optional explicit proxy for `winget download` (winget's downloaders
+    # ignore the per-user PAC script, so ISV hosts that need the proxy fail
+    # without it). Absent/empty keeps winget's default behaviour.
+    $wingetProxy = ''
+    if ($null -ne $Config.winget -and $Config.winget.PSObject.Properties['proxy'] -and
+        -not [string]::IsNullOrWhiteSpace([string]$Config.winget.proxy)) {
+        $wingetProxy = ([string]$Config.winget.proxy).Trim()
+    }
 
     $okIds = @{}
     $okScopes = @{}
@@ -1100,9 +1108,12 @@ function Export-OSyncWinget {
             '--architecture', $arch,
             '--accept-package-agreements',
             '--accept-source-agreements',
-            '--disable-interactivity',
-            '--download-directory', ('"{0}"' -f $pkgDir)
+            '--disable-interactivity'
         )
+        if (-not [string]::IsNullOrWhiteSpace($wingetProxy)) {
+            $downloadArgs += @('--proxy', $wingetProxy)
+        }
+        $downloadArgs += @('--download-directory', ('"{0}"' -f $pkgDir))
 
         # Write-OSyncLog RETURNS the JSONL path - pipe to Out-Null so the
         # export report object is the ONLY thing this function emits.
@@ -1120,11 +1131,13 @@ function Export-OSyncWinget {
         $yamls = @(Get-ChildItem -LiteralPath $pkgDir -Recurse -Filter '*.yaml' -File -ErrorAction SilentlyContinue)
 
         # A user-scope attempt may retry once with machine scope only for "no
-        # applicable installer", and never when the manifest forbids machine
-        # scope (explicit Scope: user, or MSIX/AppX). A preferred machine attempt
-        # never falls back to user.
+        # applicable installer" (on the package itself OR on a pinned
+        # machine-only dependency such as VCRedist), and never when the
+        # manifest forbids machine scope (explicit Scope: user, or MSIX/AppX).
+        # A preferred machine attempt never falls back to user.
         if ($scopeUsed -eq 'user' -and
-            (Test-OSyncWingetNoApplicableInstaller -ExitCode $result.ExitCode -Output $result.Output) -and
+            ((Test-OSyncWingetNoApplicableInstaller -ExitCode $result.ExitCode -Output $result.Output) -or
+             (Test-OSyncWingetDependencyInstallerMissing -ExitCode $result.ExitCode -Output $result.Output)) -and
             -not (Test-OSyncWingetNeedsUserScope -PackageDir $pkgDir)) {
             if (Test-Path -LiteralPath $pkgDir) {
                 Remove-Item -Recurse -Force -LiteralPath $pkgDir
@@ -1142,13 +1155,16 @@ function Export-OSyncWinget {
             }
             $downloadArgs += @(
                 '--scope', $scopeUsed,
-            '--source', 'winget',
+                '--source', 'winget',
                 '--architecture', $arch,
                 '--accept-package-agreements',
                 '--accept-source-agreements',
-                '--disable-interactivity',
-                '--download-directory', ('"{0}"' -f $pkgDir)
+                '--disable-interactivity'
             )
+            if (-not [string]::IsNullOrWhiteSpace($wingetProxy)) {
+                $downloadArgs += @('--proxy', $wingetProxy)
+            }
+            $downloadArgs += @('--download-directory', ('"{0}"' -f $pkgDir))
             $result = Invoke-OSyncWingetDownloadWithRetry `
                 -WingetExe $wingetExe -Arguments $downloadArgs -DownloadDir $pkgDir `
                 -Id $entry.Id -Version ([string]$entry.Version) -Scope $scopeUsed `

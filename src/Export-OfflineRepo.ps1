@@ -12,7 +12,9 @@
   publish chain OK, 1 = anything else).
 
   Before exporting, existing package manifests are refreshed non-interactively
-  from locally installed versions. This also applies to scheduled runs.
+  from locally installed versions. Runtime entries without a usable installed
+  version resolve the current latest winget version instead of retaining an
+  old pin. This also applies to scheduled runs.
   Runtime manifests are left unchanged when -SkipRuntime is used.
 
   Manual runs echo live progress to the console by default (milestone log

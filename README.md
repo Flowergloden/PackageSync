@@ -52,7 +52,8 @@
 1. 安装 Node.js/npm（npm 类别导出与预热需要；B 端 runtime 的 Node 由 winget 管线安装，A 侧自身需可用 npm）。
 2. 按「四、清单编辑指南」编辑五份清单：`manifests\winget-packages.txt`、`manifests\requirements.txt`、`manifests\npm-packages.txt`、`manifests\bun-packages.txt`（可空，见 4.5）、`manifests\dotfiles\`（chezmoi 源态）。
 3. （可选）核对 `config\packagesync.json`：`repoRoot`、`stagingRoot`、端口（8788/4873/4874）、`categories`、运行时钉版 `pins.*`（含 `pins.bun`——bun 运行时本体的钉版下载，`sha256` 走 5.6 的 PIN-ME 流程；**整节删除 `pins.bun` 即整体关闭 bun**，旧 config 无 bun 键不受影响）。默认 `stagingRoot=C:\PakageSync-staging` 必须使用 A 端本地 NTFS 路径：逐代 staging、`.verdaccio-a` 与可复用载荷缓存均只写该本地目录，共享 `repoRoot` 仅承载正式发布仓库；部署到其他位置时也应保持这一边界。
-   - **普通包 scope 逐包对齐 A 端已安装范围**：A 端明确识别为 user 或 machine 后写入清单并作为下载/B 端首选 scope；无 scope 的旧条目保留 user-first 回退（仅命中明确 scope 错误白名单时以 machine 重试一次，见 4.1）。Python/Node runtime bootstrap 固定 machine scope。`winget.scope` 键已从随附配置移除；**旧 config 保留该键仍可正常解析**（键被容忍、不再读取），无需先修复旧配置即可运行新工具。
+   - **普通包 scope 逐包对齐 A 端已安装范围**：A 端明确识别为 user 或 machine 后写入清单并作为下载/B 端首选 scope；无 scope 的旧条目保留 user-first 回退（仅命中明确 scope 错误白名单时以 machine 重试一次，见 4.1）；user 范围下载因依赖（如 VCRedist）无适用安装程序失败时同样以 machine 重试一次。Python/Node runtime bootstrap 固定 machine scope。`winget.scope` 键已从随附配置移除；**旧 config 保留该键仍可正常解析**（键被容忍、不再读取），无需先修复旧配置即可运行新工具。
+   - **`winget.proxy`（可选）**：winget 的下载器（DeliveryOptimization/WinINet）不读取按用户的 PAC 代理脚本，境外安装包主机直连不稳定时可为 A 端 `winget download` 配置显式代理（随附配置为 `http://10.255.243.177:3128`，与 PAC 规则等价：仅内网直连、其余走代理）。使用该键前需以管理员执行一次 `winget settings --enable ProxyCommandLineOptions`（按 SID 生效，A 端导出任务与交互用户同 SID，无需重复启用）；删除该键即恢复 winget 默认直连行为。
 4. 注册 A 端计划任务（每日 02:00 自动导出）：
 
 ```powershell
@@ -135,9 +136,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\src\Export-Manifests.
 
 手动运行 `Export-OfflineRepo.ps1` 与 A 端计划任务共用同一流程：**先非交互刷新 manifests，再导出包体**，无需提前运行交互式 `Export-Manifests.ps1`。
 
-- 仅更新本轮启用类别清单里已列出、且本机能确定已安装版本的包；未钉版条目会钉到本机版本，不自动添加新包，也不删除本机未安装的条目。winget 同时通过 user/machine 两个本地列表视图刷新明确识别的 scope。以本机状态为准，不查询仓库最新版本、不执行软件升级。
-- 刷新 winget、pip、npm 清单；npm 类别同时刷新已启用的非空 bun 清单。完整导出还会刷新 `runtime-winget.txt`；`-SkipRuntime` 保留 runtime 清单及已发布载荷。dotfiles 继续使用现有源态，不自动运行交互选择或 `chezmoi add`。
-- 保留清单条目顺序、空行、注释和换行格式；有版本或 scope 变化才写入并生成唯一的 `.bak-<UTC时间>-<唯一标识>` 备份，无变化不写不备份。缺失、未知、多安装实例冲突或 scope 无法明确识别的包保留对应原值。
+- 普通 winget/pip/npm 清单仅更新本轮启用类别里已列出、且本机能确定已安装版本的包；未钉版条目会钉到本机版本，不自动添加新包，也不删除本机未安装的条目。winget 同时通过 user/machine 两个本地列表视图刷新明确识别的 scope。普通包以本机状态为准，不查询仓库最新版本、不执行软件升级。
+- 刷新 winget、pip、npm 清单；npm 类别同时刷新已启用的非空 bun 清单。完整导出还会刷新 `runtime-winget.txt`：优先使用 A 端已安装版本，A 端未安装、版本未知或多实例版本冲突时通过 `winget show` 动态解析当前 latest 并写入本轮清单，不再沿用旧固定版本。`-SkipRuntime` 保留 runtime 清单及已发布载荷。dotfiles 继续使用现有源态，不自动运行交互选择或 `chezmoi add`。
+- 保留清单条目顺序、空行、注释和换行格式；有版本或 scope 变化才写入并生成唯一的 `.bak-<UTC时间>-<唯一标识>` 备份，无变化不写不备份。普通包的缺失、未知、多安装实例冲突或 scope 无法明确识别时保留对应原值；runtime 包按上一条回退到 latest。
 - pip 自动刷新普通包名、`==` 精确版本（含 extras、环境标记）；版本范围、URL/本地引用、带 `--hash` 的锁定清单保留原样，避免破坏约束或哈希校验，这些条目需手动维护。
 - 某类采集或回写失败时，该类不继续导出，其他类别仍可处理，但本轮整体不发布；错误进入导出日志和报告，不会静默使用旧清单交付。
 - 采集的是**运行导出的账户及其环境**可见的已安装包；自动任务应继续使用 A 端配置的用户环境。
@@ -269,7 +270,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Invoke-Off
 ```
 
 - 引导预演：`powershell -NoProfile -ExecutionPolicy Bypass -File C:\PakageSync\src\Install-OfflineBootstrap.ps1 -WhatIf`（零变更：只读仓库与 state，不写任何东西——注：会创建日志目录这个运维产物）。
-- `-SkipRuntime`：检测到 runtime 载荷漂移（`runtimeWingetHash`/`runtimeFilesHash` 与 state 不符）时不触发自愈重装 bootstrap，本轮照常应用类别包；从未 bootstrap 过的机器不受此开关影响（仍会完整引导）。
+- runtime 自愈只看 B 端实际命令能否运行：所需 Python/Node/Verdaccio（以及已交付的 Bun）启动并以退出码 0 结束即跳过 bootstrap，不比较版本、文件哈希或 `bootstrapped` 状态；命令不可启动或退出非零才自动重跑。`-SkipRuntime` 仅为旧命令行兼容保留，不会禁止不可运行 runtime 的修复。
 - 全程互斥：入口脚本先取 `<stateDir>\run\apply.lock`（拿不到最多等 60s 后本轮跳过；锁龄 >2h 或时间戳为未来视为残留毒锁自动打破）。
 
 ### 5.3 dotfiles 冲突处理（skipped）
@@ -306,7 +307,7 @@ chezmoi、bun 与 VC_redist（App Installer 链不再导出/安装，见 3.2）�
 3. 把打印的 64 位 hex 写回 config 对应键。
 4. 重跑导出 → 哈希校验通过后正常继续（文件已下载，不重复下载）。
 
-- 升级**运行时钉版**（Python/Node/Verdaccio/chezmoi/bun 版本）后，B 端须**手动重跑一次 bootstrap**（幂等；packages 任务也有内容漂移自愈兜底，见已知限制 L10）。
+- 升级**运行时钉版**（Python/Node/Verdaccio/chezmoi/bun 版本）后，如需让 B 端切换到新版本须**手动重跑一次 bootstrap**（幂等）。packages 任务只修复不可运行的 runtime，不因版本或内容变化自动升级仍可运行的包。
 
 ### 5.7 工具本体到 B 的部署渠道（runtime\tool → C:\PakageSync\）
 
@@ -318,7 +319,7 @@ chezmoi、bun 与 VC_redist（App Installer 链不再导出/安装，见 3.2）�
 
 ### 5.8 winget 增量同步（跳过未变包）
 
-winget 类别在两端各有一层增量跳过，实际导出、复制与安装仍遵循完整信任根链。B 端仓库侧只读取 `index.json` 与 `files.json` 的预计算 SHA256，即使新代需要处理也不会为完整性预检逐个读取远端载荷；载荷只在复制到本地工作副本后逐文件复核。此外，B 端非 WhatIf 轮次若确认当前 `index.json` 同代已全部应用且已完成 bootstrap，会直接 NO-OP，连清单检查也跳过；packages 轮次还要求无 runtime 漂移。
+winget 类别在两端各有一层增量跳过，实际导出、复制与安装仍遵循完整信任根链。B 端仓库侧只读取 `index.json` 与 `files.json` 的预计算 SHA256，即使新代需要处理也不会为完整性预检逐个读取远端载荷；载荷只在复制到本地工作副本后逐文件复核。此外，B 端非 WhatIf 轮次若确认当前 `index.json` 同代已全部应用且所需 runtime 命令均可运行，会直接 NO-OP，连清单检查也跳过；任一所需命令不可运行时仍回退完整信任根检查。
 
 **A 端导出（P1，复用先前成功代）**：钉版条目 `Id@version` 满足以下全部条件时，优先从本地最新成功代的 `winget\<Id>\` 复制载荷进 staging，本地代缺失/损坏或包不可复用时才检查共享 `repoRoot`，**不调用 `winget download`**（导出报告 `reused` 数组记录）：
 
@@ -335,7 +336,7 @@ winget 类别在两端各有一层增量跳过，实际导出、复制与安装�
 
 winget delta 仅从现在 repo 复制新增/变化文件及当前 `files.json`；未变化文件优先硬链接到已验证基线，失败则复制基线，基线文件缺失时再从 repo 复制。当前清单已删除的包、安装器或依赖不会进入新代。新代仍是逻辑完整目录，现有安装、本地 HTTP、runtime winget 包和自刷新消费方式不变。apply 结果与本代本地 `copy-plan.json` 按类记录 `mode`、`baseExportedAtUtc`、`fallbackReason`，以及 `copiedFiles/copiedBytes`、`reusedFiles/reusedBytes`、`deletedFiles/deletedBytes` 和硬链接/基线复制明细。
 
-**校验与保留策略不变的安全边界**：新 work 写入 `.verified` 前仍逐文件执行全量 bytes/SHA256 复核；任一变化文件损坏会删除新代且不推进该类 `lastApplied`。清理除保留最新两代外，还保护 system/user state 中各类 `lastApplied` 引用的已验证基线。首次 bootstrap 与 runtime 漂移 self-heal 的独立工作副本仍走原有全量路径，不在本轮 delta 优化范围内。
+**校验与保留策略不变的安全边界**：新 work 写入 `.verified` 前仍逐文件执行全量 bytes/SHA256 复核；任一变化文件损坏会删除新代且不推进该类 `lastApplied`。清理除保留最新两代外，还保护 system/user state 中各类 `lastApplied` 引用的已验证基线。首次 bootstrap 与 runtime 不可运行时的修复仍走原有全量工作副本路径，不在本轮 delta 优化范围内。
 
 **B 端包级安装跳过（P2，独立本地版本与 scope 记录）**：安装循环比较工作副本 YAML 的 `PackageVersion` 与 `system-state.json` 的 `winget[<Id>].version`；交付条目有目标 scope 时还比较记录中的 `scope`。全部匹配才记入 `skipped` 并跳过安装，不比较 `InstallerSha256`，不调用 `winget list`，也不读取 ARP 或 AppX。版本不同、没有本地记录、目标 scope 不同或旧记录缺 scope 时才走正常安装/更新；全部命中时不解析 winget、不执行 `winget --version`，也不启动本地 HTTP 服务。类别级同代、内容等价和整轮快速 NO-OP 同样不做额外安装状态验证，因此无更新时不会为了探测而访问 winget 源或拉取安装器。
 
@@ -360,7 +361,7 @@ winget delta 仅从现在 repo 复制新增/变化文件及当前 `files.json`�
 7. **L7. 端口 8788/4873/4874 为双端一致常量**：改端口须 A 侧改 config 并**重新导出**（见 5.5），B 端 config 永不覆盖 URL 中烙死的端口。
 8. **L8. B 端 `C:\PakageSync\config` 归本地所有**：自刷新永不覆盖它；A 侧 config schema 变更需人工合并。
 9. **L9. chezmoi 首轮语义**：首轮无基线时，预存且内容与源不同的文件一律视为本地改动，**保守跳过并报告**，绝不覆盖。
-10. **L10. 升级运行时钉版后 B 须手动重跑 bootstrap**：Python/Node/Verdaccio/chezmoi 版本升级后手动重跑（幂等）；此外 packages 任务有内容漂移自愈兜底——`runtimeWingetHash`/`runtimeFilesHash` 相对 system-state 记录漂移时自动重跑 bootstrap ③④（SYSTEM 自愈路径见 L13）。
+10. **L10. runtime 升级与修复分离**：Python/Node/Verdaccio/chezmoi/bun 仍可运行时，packages 任务不因钉版或载荷内容变化自动重装；需要升级时手动重跑 bootstrap。只有所需命令不可启动或退出非零才触发自愈，状态标记和 `runtimeWingetHash`/`runtimeFilesHash` 不参与判断。
 11. **L11. App Installer 安装链已移除（2026-09 决策）**：bootstrap 不再安装 msixbundle/VCLibs/UI.Xaml（现代 Windows 自带 App Installer/winget），步骤①仅校验 winget.exe 存在；原「三件套真实安装链在 A 机不可执行」的限制随移除而关闭。
 12. **L12. B 端首次引导必须先手工复制 runtime\tool**：`Copy-Item C:\OfflineRepo\runtime\tool\* C:\PakageSync\` 后再从本地副本运行 bootstrap（见 3.2 / 5.7）。
 13. **L13. SYSTEM 自愈 bootstrap 路径未经完整 QA**：该自动路径仅作自愈兜底，QA 不覆盖完整链；失败不阻断完成判定（手动 bootstrap 仍是受支持路径）。

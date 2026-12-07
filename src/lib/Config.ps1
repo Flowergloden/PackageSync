@@ -134,6 +134,13 @@ function Get-OSyncConfig {
     if ($config.winget.architecture -notin @('x64', 'x86', 'arm64')) {
         throw "Get-OSyncConfig: config key 'winget.architecture' must be one of x64/x86/arm64; got '$($config.winget.architecture)'."
     }
+    # winget.proxy is OPTIONAL (presence-gated): when set, A-side `winget
+    # download` invocations pass it as --proxy. An absent or empty value
+    # keeps winget's default (no explicit proxy).
+    $wingetProxy = Get-ONestedValue -Object $config -Path 'winget.proxy'
+    if ($null -ne $wingetProxy -and $wingetProxy -isnot [string]) {
+        throw "Get-OSyncConfig: config key 'winget.proxy' must be a string when present; got '$($wingetProxy)'."
+    }
 
     # --- pip settings ---
     if ($config.pip.downloadArgs -isnot [System.Array] -or $config.pip.downloadArgs.Count -eq 0) {

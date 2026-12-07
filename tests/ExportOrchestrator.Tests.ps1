@@ -195,6 +195,7 @@ Describe 'ExportOrchestrator' {
         # Pre-flight resolvers: fake success by default (per-test overrides below).
         Mock Resolve-OSyncPython { return 'C:\fake\python.exe' }
         Mock Resolve-OSyncWingetExePath { return 'C:\fake\winget.exe' }
+        Mock Get-OSyncLatestWingetVersion { return '24.19.1' }
     }
 
     Context 'automatic manifest refresh before export' {

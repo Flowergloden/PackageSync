@@ -271,6 +271,45 @@ function Test-OSyncWingetNoApplicableInstaller {
     return ($Output -match '(?i)no applicable installer|找不到适用的安装程序')
 }
 
+function Test-OSyncWingetDependencyInstallerMissing {
+    <#
+    .SYNOPSIS
+    Identifies winget's "dependency has no suitable installer" download
+    failure - the DEPENDENCY-level sibling of
+    Test-OSyncWingetNoApplicableInstaller.
+
+    .DESCRIPTION
+    OBSERVED (winget v1.29.380, export 2026-12-07): `winget download
+    --scope user` for a package whose manifest pins a machine-only
+    dependency (e.g. Microsoft.VCRedist.2015+.x64 14.52.37029.0) fails
+    during dependency resolution BEFORE the package installer itself is
+    downloaded:
+
+        No suitable installer found for manifest
+        Microsoft.VCRedist.2015+.x64 with version 14.52.37029.0
+
+    with exit code -1978334972 (0x8A150104). The scope filter is applied
+    to the dependency set too, so the machine-only dependency finds no
+    installer at user scope. The main package's own "no applicable
+    installer" text (Test-OSyncWingetNoApplicableInstaller) does NOT
+    match this output, so without this detector the user->machine retry
+    never fires for these packages.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $false)]
+        [int]$ExitCode = 0,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$Output = ''
+    )
+
+    if ($ExitCode -eq -1978334972) { return $true }
+    return ($Output -match '(?i)no suitable installer found for manifest|找不到.{0,8}程序包清单.{0,8}安装程序')
+}
+
 function Test-OSyncWingetIsPortable {
     <#
     .SYNOPSIS

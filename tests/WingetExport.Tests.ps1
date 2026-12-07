@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Pester 5 unit tests for src\lib\WingetExport.ps1.
@@ -309,6 +309,35 @@ Describe 'WingetExport: bounded retry for transient download failures' {
         Should -Invoke Write-OSyncLog -Times 2
     }
 }
+Describe 'WingetExport: dependency-level no-suitable-installer detection' {
+
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+    }
+
+    It 'matches the observed exit code -1978334972 (0x8A150104)' {
+        Test-OSyncWingetDependencyInstallerMissing -ExitCode -1978334972 -Output '' | Should -BeTrue
+    }
+
+    It 'matches the English output text' {
+        Test-OSyncWingetDependencyInstallerMissing -ExitCode 1 `
+            -Output 'No suitable installer found for manifest Microsoft.VCRedist.2015+.x64 with version 14.52.37029.0' | Should -BeTrue
+    }
+
+    It 'matches the Chinese output text' {
+        Test-OSyncWingetDependencyInstallerMissing -ExitCode 1 `
+            -Output '找不到与程序包清单的安装程序 Microsoft.VCRedist.2015+.x64 版本 14.52.37029.0' | Should -BeTrue
+    }
+
+    It 'does not match the package-level no-applicable-installer result' {
+        Test-OSyncWingetDependencyInstallerMissing -ExitCode -1978335216 -Output 'No applicable installer found' | Should -BeFalse
+    }
+
+    It 'does not match an unrelated download failure' {
+        Test-OSyncWingetDependencyInstallerMissing -ExitCode -1978335224 -Output 'InternetOpenUrl() failed. 0x80072efd' | Should -BeFalse
+    }
+}
+
 Describe 'WingetExport: export loop with a fake winget (no network)' {
 
     BeforeAll {
@@ -337,11 +366,18 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
             'echo %*| findstr /C:"Foo.Bar999" >nul',
             'if not errorlevel 1 exit /b 1',
             'echo %*| findstr /C:"synthetic.MachineScope" >nul',
-            'if errorlevel 1 goto normal_download',
+            'if errorlevel 1 goto check_depmissing',
             'echo %*| findstr /C:"--scope user" >nul',
             'if errorlevel 1 goto normal_download',
             'echo No applicable installer found',
             'exit /b 1',
+            ':check_depmissing',
+            'echo %*| findstr /C:"synthetic.DepMissing" >nul',
+            'if errorlevel 1 goto normal_download',
+            'echo %*| findstr /C:"--scope user" >nul',
+            'if errorlevel 1 goto normal_download',
+            'echo No suitable installer found for manifest Microsoft.VCRedist.2015+.x64 with version 14.52.37029.0',
+            'exit /b -1978334972',
             ':normal_download',
             'echo %*| findstr /C:"synthetic.BrokenManifest" >nul',
             'if not errorlevel 1 goto broken',
@@ -442,6 +478,65 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope user' }).Count | Should -Be 1
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope machine' }).Count | Should -Be 0
     }
+    It 'retries once as machine when a pinned dependency has no suitable installer at user scope' {
+        $staging = Join-Path $TestDrive 'staging-dep-missing'
+        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
+        $list = @(
+            [pscustomobject]@{ Id = 'synthetic.DepMissing'; Version = '1.0.0'; Line = 1 }
+        )
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
+            -Config $script:testConfig -WingetExePath $script:fakeWinget
+
+        $report.failed.Count | Should -Be 0
+        $report.ok.Count | Should -Be 1
+        $report.ok[0].Id | Should -Be 'synthetic.DepMissing'
+        $report.ok[0].Scope | Should -Be 'machine'
+        @($report.ok[0].ScopeAttempts) | Should -Be @('user', 'machine')
+
+        $invocations = @(Get-Content -LiteralPath $script:fakeLog)
+        @($invocations | Where-Object { $_ -match 'synthetic\.DepMissing' -and $_ -match '--scope user' }).Count | Should -Be 1
+        @($invocations | Where-Object { $_ -match 'synthetic\.DepMissing' -and $_ -match '--scope machine' }).Count | Should -Be 1
+    }
+
+    It 'passes --proxy to winget download when config.winget.proxy is set' {
+        $staging = Join-Path $TestDrive 'staging-proxy'
+        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
+        $proxyConfig = [pscustomobject]@{
+            role     = 'A'
+            repoRoot = (Join-Path $TestDrive 'repo')
+            stateDir = 'C:\ProgramData\PakageSync'
+            httpBind = '127.0.0.1'
+            httpPort = 8788
+            winget   = [pscustomobject]@{ scope = 'machine'; architecture = 'x64'; proxy = 'http://10.0.0.1:3128' }
+        }
+        $list = @(
+            [pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 }
+        )
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
+            -Config $proxyConfig -WingetExePath $script:fakeWinget
+
+        $report.failed.Count | Should -Be 0
+        $invocations = @(Get-Content -LiteralPath $script:fakeLog)
+        @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--proxy http://10\.0\.0\.1:3128' }).Count | Should -Be 1
+    }
+
+    It 'omits --proxy when config.winget.proxy is absent' {
+        $staging = Join-Path $TestDrive 'staging-no-proxy'
+        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
+        $list = @(
+            [pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 }
+        )
+
+        $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging `
+            -Config $script:testConfig -WingetExePath $script:fakeWinget
+
+        $report.failed.Count | Should -Be 0
+        $invocations = @(Get-Content -LiteralPath $script:fakeLog)
+        @($invocations | Where-Object { $_ -match '--proxy' }).Count | Should -Be 0
+    }
+
     It 'uses the A-side machine scope directly and delivers that target to B' {
         $staging = Join-Path $TestDrive 'staging-preferred-machine'
         if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }

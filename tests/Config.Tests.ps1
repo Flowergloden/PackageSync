@@ -59,6 +59,25 @@ Describe 'OfflineSync config loading (Get-OSyncConfig)' {
             $config.repoRoot | Should -Be 'C:\OfflineRepo'
             $config.stateDir | Should -Be 'C:\ProgramData\PakageSync'
         }
+
+        It 'accepts a config with winget.proxy set and one without it' {
+            $withProxy = Join-Path $testRoot 'with-proxy.json'
+            New-TestConfig -OutFile $withProxy -Mutate { param($o) $o.winget | Add-Member -NotePropertyName proxy -NotePropertyValue 'http://10.0.0.1:3128' -Force }
+            (Get-OSyncConfig -Path $withProxy).winget.proxy | Should -Be 'http://10.0.0.1:3128'
+
+            $noProxy = Join-Path $testRoot 'no-proxy.json'
+            New-TestConfig -OutFile $noProxy -Mutate { param($o) $o.winget.PSObject.Properties.Remove('proxy') }
+            (Get-OSyncConfig -Path $noProxy).winget.PSObject.Properties['proxy'] | Should -BeNullOrEmpty
+        }
+
+        It 'throws when winget.proxy is not a string, naming the key' {
+            $bad = Join-Path $testRoot 'bad-proxy.json'
+            New-TestConfig -OutFile $bad -Mutate { param($o) $o.winget | Add-Member -NotePropertyName proxy -NotePropertyValue 3128 -Force }
+            $err = $null
+            try { Get-OSyncConfig -Path $bad } catch { $err = $_ }
+            $err | Should -Not -BeNullOrEmpty
+            $err.Exception.Message | Should -BeLike '*winget.proxy*'
+        }
     }
 
     Context 'failure paths' {
