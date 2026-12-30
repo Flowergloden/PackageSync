@@ -11,10 +11,11 @@
 #   - The probe evidence (sudo version, captured output, exit code) is
 #     written into the test output via Write-Host.
 #
-# Skipped automatically when Windows sudo is not on PATH. The elevation
-# state is mocked to $false so the executor takes the sudo --inline path;
-# the probe process itself already holds an admin token, so sudo runs the
-# child elevated WITHOUT an interactive UAC prompt.
+# Skipped automatically when Windows sudo is unavailable (missing or
+# `sudo --version` fails) or when the test process is NOT elevated. The
+# executor's elevation check is mocked to $false so it takes the sudo
+# --inline path, while the probe process itself holds an admin token so
+# sudo runs the child elevated WITHOUT an interactive UAC prompt.
 
 Describe 'Integration probe: fake winget through real sudo --inline' {
     BeforeAll {
@@ -27,16 +28,26 @@ Describe 'Integration probe: fake winget through real sudo --inline' {
         . (Join-Path $PSScriptRoot '..\src\lib\State.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
 
-        $script:sudoAvailable = $null -ne (Get-Command sudo -CommandType Application -ErrorAction SilentlyContinue)
-        if ($script:sudoAvailable) {
+        $bootstrapPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        $script:isElevated = $bootstrapPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+        $script:sudoAvailable = $false
+        $v = ''
+        if ($null -ne (Get-Command sudo -CommandType Application -ErrorAction SilentlyContinue)) {
+            $oldEap = $ErrorActionPreference
             try {
+                $ErrorActionPreference = 'Continue'
                 $v = (& sudo.exe --version 2>&1 | Out-String).Trim()
+                $script:sudoAvailable = ($LASTEXITCODE -eq 0)
             }
             catch { $v = '(version query failed)' }
-            Write-Host "PROBE sudo available: $v"
+            finally { $ErrorActionPreference = $oldEap; $global:LASTEXITCODE = 0 }
+        }
+        if ($script:sudoAvailable) {
+            Write-Host "PROBE sudo available (exit 0): $v (process elevated=$script:isElevated)"
         }
         else {
-            Write-Host 'PROBE sudo NOT available on PATH - sudo --inline probe will be skipped.'
+            Write-Host "PROBE sudo NOT usable on PATH (version output: $v) - sudo --inline probe will be skipped."
         }
 
         # Fake winget under a SPACED directory name to prove path quoting
@@ -54,9 +65,13 @@ exit /b 42
         [System.IO.File]::WriteAllText($script:fakeWinget, $fakeBody, [System.Text.Encoding]::ASCII)
     }
 
-    It 'sudo --inline runs the fake winget: inline output, preserved working directory, exit code 42 propagated' {
+    It 'sudo --inline runs the fake winget: inline output, preserved working directory, exit code 42 propagated' -Tag Slow {
         if (-not $script:sudoAvailable) {
-            Set-ItResult -Skipped -Because 'Windows sudo is not available on this machine'
+            Set-ItResult -Skipped -Because 'Windows sudo is not usable on this machine (missing from PATH or `sudo --version` returned non-zero)'
+            return
+        }
+        if (-not $script:isElevated) {
+            Set-ItResult -Skipped -Because 'probe requires an elevated (Administrator) process so sudo --inline runs without an interactive UAC prompt'
             return
         }
 

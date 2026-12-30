@@ -350,8 +350,6 @@ winget delta 仅从现在 repo 复制新增/变化文件及当前 `files.json`�
 
 ## 六、已知限制
 
-## 六、已知限制
-
 1. **L1. winget 包依赖离线解析仅经合成 fixture 验证**：`Dependencies` 子目录依赖的端到端离线解析只用合成清单 fixture 覆盖，未经真实复杂依赖包实测（真实 7zip 无依赖，未出现 `Dependencies\` 目录）。
 2. **L2. SYSTEM 上下文需机器级 VC_redist**：SYSTEM 计划任务运行 winget 的前提是机器级 VC++ 运行库（bootstrap 步骤⓪静默安装 VC_redist；Appx 版 VCLibs 已随 App Installer 安装链移除而不再相关）。
 3. **L3. LocalManifestFiles 为 per-user 设置**：bootstrap 按**双上下文分别启用**（管理员 + 一次性 SYSTEM 任务）。winget v1.29.290 上它位于 `C:\ProgramData\Microsoft\WinGet\<SID>\settings\pkg\Microsoft.DesktopAppInstaller\admin_settings`（哈希保护文件，用 `winget settings export` 查看/备份）；SYSTEM 上下文路径不同：`C:\ProgramData\Microsoft\WinGet\S-1-5-18\settings\win\defaultState\admin_settings`——两处均以首次真实安装验证生效。
@@ -381,3 +379,48 @@ winget delta 仅从现在 repo 复制新增/变化文件及当前 `files.json`�
 25. **L25. 纯局部包部署仍需 npm 主清单非空**：`manifests\npm-packages.txt` 为空时导出直接报错（现有契约不变）——只用 `paths.npmLocalDirs` 的部署也须至少保留一条主清单条目（见 4.6）。
 26. **L26. 依赖清单目录的 range spec 按导出时解析结果冻结进快照**：依赖清单目录（见 4.6）的 `dependencies`/`devDependencies` 中的版本范围（如 `^1.2.3`）在 A 端导出时经 `npm install name@^1.2.3` 解析为 registry 当前最新匹配版本并缓存进 storage 快照。B 端始终消费该冻结快照，因此 B 上 `npm install` 可重现（同一份快照）。但若 A 端在一段时间后重跑导出，可能解析到 npmjs 上的更新版本（范围不变、实际内容变）——这与主清单中 `name@version` 的精确版本行为不同：主清单条目钉版锁定具体版本，而 range spec 按导出时间点解析。需精确控制时把依赖从清单目录移入主清单钉版。新增的 workspace 递归（见 4.6）同样按导出时解析冻结：`workspace:*` 等本地 spec 被跳过（非 registry 可解析），其余 registry 范围的解析结果随快照冻结。
 27. **L27. portable 不做自动反向 scope 降级**：普通包首选 A 端已安装 scope；无 scope 旧条目才以 user 首装。仅 user 首选命中白名单 scope 错误（无适用安装器 `0x8A150010`、访问拒绝 `0x80070005`；portable 加 `0x8A150052`/`0x8A150054`/`0x8A150057`）时经统一提升执行器以 machine 重试一次，machine 首选失败不降级 user；portable 残破清理只在 052/054/057 时执行一次（best-effort，失败不阻断）。常规同步不探测实际安装状态或自动卸载迁移健康已装包，本地记录边界见 5.9。该条目保留作为历史结论索引。
+
+## 七、测试与速度分级
+
+仓库的 Pester 测试通过 `tests/Invoke-OSyncTests.ps1` 按速度档位运行，兼容 Windows PowerShell 5.1 与 PowerShell 7（`powershell` 与 `pwsh` 均可）。测试脚本不使用 `??`、三元运算符、`ForEach-Object -Parallel` 等 PowerShell 7 专属语法。
+
+### 7.1 三档速度标签约定
+
+测试速度标签只有 `Fast`、`Medium`、`Slow` 三档，且**只写在 `It` 的 `-Tag` 参数上**（如 `It '...' -Tag Fast { ... }`）；`Describe` 与 `Context` 上禁止打这三档标签。每个 `It`（包括 `-ForEach` 批量生成的测试）必须恰好带一个速度标签。Pester 的标签继承会把父块与子块的标签取并集，父块标 `Slow` 会让其下所有子测试同时带上 `Slow` 标签，导致 `-Tag Slow` 把 Fast 层子测试也选中。
+
+- `Fast`：纯逻辑与进程内测试。允许 Mock、内存 Fake 与 `TestDrive` 临时文件；不启动任何外部子进程（含 `.cmd` 假 CLI、`cmd`、`robocopy`、`icacls`、`powershell`、`sudo`）、不监听或连接 socket、不修改真实 ACL/注册表/计划任务、不使用固定 `Start-Sleep` 等待（Mock 掉 `Start-Sleep` 的测试算 `Fast`）。
+- `Medium`：本地集成测试。可在 `TestDrive` 内运行 `.cmd` 轻量假 CLI 子进程、仅限 `TestDrive` 且事后恢复的 `robocopy`/`icacls`、本机回环（loopback）HTTP/TCP（如 HttpServer），或用 `powershell.exe` 子进程运行入口 CLI（仓库与 state 全部位于 `TestDrive`）。不访问外网，不触碰正式目录或正式计划任务。
+- `Slow`：真实系统权限/能力探针（如真实 `sudo` 探针）或长墙钟等待（如真实 1 秒锁超时测试）。
+
+### 7.2 测试运行器用法
+
+```powershell
+# 默认只跑 Fast（也支持 pwsh -NoProfile -ExecutionPolicy Bypass -File ...）
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-OSyncTests.ps1
+
+# 多档组合：通过 -Command 调用以便 [string[]] 正确接收数组元素
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& tests\Invoke-OSyncTests.ps1 -Tier Fast,Medium"
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-OSyncTests.ps1 -Tier Slow
+
+# 指定测试文件（支持 tests 目录下的文件名、相对路径或绝对路径）
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-OSyncTests.ps1 -Path tests\Logging.Tests.ps1
+
+# 仅静态审计速度标签，不执行测试（同时校验 It 恰好一个速度标签、Describe/Context 不带速度标签）
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-OSyncTests.ps1 -VerifyTags
+```
+
+- 防空假绿：若所选档位在目标范围内选中 0 个测试（Pester 结果 `TotalCount - NotRunCount` 为 0），运行器以退出码 1 失败，避免漏打速度标签导致空跑假绿；合规跳过（`Skipped`）不判失败。加 `-PassThru` 会把 Pester 结果对象写入管道，默认只由 Pester 输出摘要并由运行器打印一行分级汇总。
+- 直接调用 `Invoke-Pester -Path ...`（不带 `Filter.Tag`）会执行文件内全部 `It`，不受速度标签限制；需要按档快速验证时应通过 `tests/Invoke-OSyncTests.ps1` 运行。
+
+### 7.3 E2E 端到端测试与全量回归边界
+
+5 个 E2E 场景 `Winget`、`Publish`、`PipNpm`、`Dotfiles`、`FailureMatrix`（对应 `tests/e2e/Invoke-E2E<Name>.ps1`）整体属于 `Slow` 层端到端场景：不放进 Pester `Filter.Tag` 混跑，也不能靠 `-Tier` 隐式触发，必须由 `-E2E` 显式指定（短名不区分大小写，也可传 `All` 或完整脚本文件名如 `Invoke-E2EWinget.ps1`）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-OSyncTests.ps1 -E2E Winget
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-OSyncTests.ps1 -E2E All
+```
+
+运行器对每个选中的 E2E 脚本在独立 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <绝对路径>` 子进程中执行（默认单场景超时上限 1800 秒，可用 `-E2ETimeoutSeconds` 调整），非零退出码或超时均计入失败。
+
+E2E 场景默认**不附带全量 Pester 回归**，以控制单次端到端耗时；如确需全量回归，直接单独运行对应的 E2E 脚本并显式传入它自身的 `-RunFullRegression` 开关（该开关默认关闭，由 E2E 脚本实现）。全量测试只在明确需要时运行，日常验证应优先用 `-Tier` 或 `-Path` 圈定范围。

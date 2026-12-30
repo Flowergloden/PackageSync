@@ -15,10 +15,11 @@
        mirror to the B-side work copy.
     2. python -m venv; Invoke-OSyncPipApply -> venv pip list shows six 1.16.0;
        state.pip records it.
-    3. requirements copy bumped to six==1.17.0 (the NEW version); round-2 export
+    3. requirements copy set to an explicit pinned fixture six==1.17.0 (written
+       fresh, independent of operator manifest lines); round-2 export
        (pip category) -> mirror -> re-apply WITH --upgrade (config
-       pip.upgradeOnApply=true) -> venv pip list shows six 1.17.0; the JSONL log
-       proves the --upgrade flag reached the pip command line.
+       pip.upgradeOnApply=true) -> venv pip list shows six 1.17.0 and state.pip
+       records 1.17.0 (asserted on public state, no cross-round log scan).
 
   NPM chain (portable Verdaccio + real scheduled-task stop->copy->start path):
     4. Temporary QA task 'PakageSync-Verdaccio-QA' runs the portable Verdaccio
@@ -63,7 +64,7 @@
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\tests\e2e\Invoke-E2EPipNpm.ps1
         [-LandingRoot <dir>] [-EvidencePath <file>] [-DoneFile <file>]
-        [-KeepArtifacts] [-SkipPesterFinal]
+        [-KeepArtifacts] [-RunFullRegression] [-PythonExe <path>] [-NpmrcPath <path>]
 #>
 
 [CmdletBinding()]
@@ -72,8 +73,13 @@ param(
     [string]$EvidencePath,
     [string]$DoneFile,
     [switch]$KeepArtifacts,
-    # Dev aid: skip the final full-suite Pester run (both shells) at the end.
-    [switch]$SkipPesterFinal
+    # Opt-in: run the final full-suite Pester regression (both shells).
+    [switch]$RunFullRegression,
+    # Explicit python interpreter override for creating the sandbox venv.
+    # Default: product resolver Resolve-OSyncApplyPython (HKLM machine PATH probe).
+    [string]$PythonExe,
+    # Explicit builtin npmrc override. Default: <nodeDir from Machine PATH>\node_modules\npm\npmrc.
+    [string]$NpmrcPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -100,9 +106,11 @@ $script:QaVerdaccioPort = 0
 $script:QaVerdaccioUrl = ''
 $script:QaTaskName = 'PakageSync-Verdaccio-QA'
 $script:NodeExe = ''
-$script:MachinePy = 'C:\Program Files\Python312\python.exe'
+$script:MachinePy = ''
 $script:VenvPy = ''
 $script:DummyPid = $null
+$script:ProcessNpmRegPresent = $false
+$script:ProcessNpmRegValue = $null
 
 # ---------------------------------------------------------------------------
 # evidence + assertion helpers (same shape as todo 18)
@@ -188,6 +196,79 @@ function Wait-E2EPortListening {
         Start-Sleep -Milliseconds 250
     }
     return (-not (Test-PortFree -Port $Port))
+}
+
+function Stop-E2EVerdaccioTaskAndWait {
+    # Stops the QA verdaccio task via schtasks /End and condition-polls (250 ms)
+    # until BOTH the task state is Ready (or gone) AND the QA port is free.
+    param([Parameter(Mandatory = $true)][string]$TaskName, [int]$TimeoutSeconds = 30)
+    $null = & schtasks.exe /End /TN $TaskName 2>&1
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        $taskReady = ($null -eq $t -or $t.State -eq 'Ready')
+        $portFree = Test-PortFree -Port $script:QaVerdaccioPort
+        if ($taskReady -and $portFree) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+function Resolve-E2ENpmrcPath {
+    # Resolves the builtin npmrc exactly like the product:
+    # <nodeInstallDir from HKLM machine PATH>\node_modules\npm\npmrc.
+    param([Parameter(Mandatory = $false)][string]$Override)
+    if (-not [string]::IsNullOrWhiteSpace($Override)) {
+        if (-not (Test-Path -LiteralPath $Override -PathType Leaf)) { throw "NpmrcPath override '$Override' not found." }
+        return (Get-Item -LiteralPath $Override).FullName
+    }
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if (-not [string]::IsNullOrWhiteSpace($machinePath)) {
+        foreach ($dir in ($machinePath -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+            $d = $dir.Trim()
+            $candidate = Join-Path $d 'node_modules\npm\npmrc'
+            if ((Test-Path -LiteralPath (Join-Path $d 'node.exe') -PathType Leaf) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                return $candidate
+            }
+        }
+    }
+    throw 'Builtin npmrc not found under any node.exe directory on the HKLM machine PATH (pass -NpmrcPath explicitly if non-standard).'
+}
+
+function Resolve-E2EPythonExe {
+    # Uses -PythonExe override when given, else the product's own resolver
+    # Resolve-OSyncApplyPython (HKLM machine PATH probe, rejects store stubs).
+    param([Parameter(Mandatory = $false)][string]$Override)
+    if (-not [string]::IsNullOrWhiteSpace($Override)) {
+        $resolved = $Override
+        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            $cmd = Get-Command $Override -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { $resolved = $cmd.Source }
+        }
+        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) { throw "PythonExe override '$Override' was not found." }
+        if (-not (Test-OSyncPythonInterpreter -PythonPath $resolved)) { throw "PythonExe override '$resolved' failed the product interpreter probe." }
+        return $resolved
+    }
+    $resolved = Resolve-OSyncApplyPython
+    if ([string]::IsNullOrWhiteSpace($resolved) -or -not (Test-OSyncPythonInterpreter -PythonPath $resolved)) {
+        throw "Resolve-OSyncApplyPython returned no usable python interpreter ('$resolved'); pass -PythonExe explicitly."
+    }
+    return $resolved
+}
+
+function Write-E2EDoneFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][int]$ExitCode
+    )
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = $Path + '.tmp.' + $PID
+    [System.IO.File]::WriteAllText($tmp, ("EXIT={0}`r`n" -f $ExitCode), $script:Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 function Get-E2EListenerPids {
@@ -349,13 +430,16 @@ function Publish-E2ECategories {
             'npm' {
                 # A-side npm warm-up + the verdaccio install hit the real npm
                 # registry (todo-11 documented workaround for the operator's
-                # no-uplink user npmrc).
+                # no-uplink user npmrc). Preserve/restore the caller's process env.
+                $hadReg = (Test-Path Env:NPM_CONFIG_REGISTRY)
+                $prevReg = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Process')
                 $env:NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org/'
                 try {
                     $rep = Export-OSyncNpm -Config $c -StagingDir $staging -ConfigPath $script:ConfigOut
                 }
                 finally {
-                    Remove-Item Env:NPM_CONFIG_REGISTRY -ErrorAction SilentlyContinue
+                    if ($hadReg) { $env:NPM_CONFIG_REGISTRY = $prevReg }
+                    else { Remove-Item Env:NPM_CONFIG_REGISTRY -ErrorAction SilentlyContinue }
                 }
                 Write-Evidence "  $Tag npm export: warmed=$($rep.warmed.Count) failed=$($rep.failed.Count) tarballs=$($rep.tarballCount) aPort=$($rep.aPort)"
                 Assert-E2EFatal ($rep.failed.Count -eq 0) "$Tag npm export has no failed packages" "(got $($rep.failed.Count))"
@@ -436,6 +520,9 @@ if ([string]::IsNullOrWhiteSpace($EvidencePath)) {
 if ([string]::IsNullOrWhiteSpace($DoneFile)) {
     $DoneFile = Join-Path $env:TEMP 'osync-e2e-21.done'
 }
+if (Test-Path -LiteralPath $DoneFile -PathType Leaf) {
+    Remove-Item -LiteralPath $DoneFile -Force -ErrorAction Stop
+}
 
 $script:LandingRoot = $LandingRoot
 $script:EvidencePath = $EvidencePath
@@ -451,30 +538,16 @@ $script:VenvPy = Join-Path $venvDir 'Scripts\python.exe'
 $wrapperPath = Join-Path $LandingRoot 'verdaccio-wrapper.cmd'
 $hitDir = Join-Path $LandingRoot 'npm-install-hit'
 
-# RunsDir must exist before the baseline snapshot (Get-E2EFreshNpmRegistry
-# redirects a child's output into it).
-New-Item -ItemType Directory -Path (Join-Path $LandingRoot 'runs') -Force | Out-Null
-$script:RunsDir = (Get-Item -LiteralPath (Join-Path $LandingRoot 'runs')).FullName
-
-# --- baseline snapshot of A's machine npm state (restore target) ---
-$npmrcPath = Join-Path $env:ProgramFiles 'nodejs\node_modules\npm\npmrc'
-$baselineNpmrcBytes = [System.IO.File]::ReadAllBytes($npmrcPath)
-$baselineBakPresent = Test-Path -LiteralPath ($npmrcPath + '.osyncbak') -PathType Leaf
-$baselineRegistry = Get-E2EFreshNpmRegistry
-$baselineMachineEnv = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
-
-Write-Evidence "===== todo 21 E2E pip + npm chain start: $([datetime]::UtcNow.ToString('o')) ====="
-Write-Evidence "repo root (module source): $repo"
-Write-Evidence "landing root: $LandingRoot"
-Write-Evidence "evidence: $EvidencePath"
-Write-Evidence "elevated: $isAdmin"
-Write-Evidence "baseline builtin npmrc: '$npmrcPath' bytes=$($baselineNpmrcBytes.Length) content=[$([System.Text.Encoding]::UTF8.GetString($baselineNpmrcBytes).Replace("`r`n", ' / ').Replace("`n", ' / '))]"
-Write-Evidence "baseline .osyncbak present: $baselineBakPresent"
-Write-Evidence "baseline fresh 'npm config get registry' = '$baselineRegistry'"
-Write-Evidence "baseline machine NPM_CONFIG_REGISTRY = '$baselineMachineEnv'"
-Write-Evidence "node: $(& node --version 2>&1 | Out-String) npm: $(& npm --version 2>&1 | Out-String) machinePy exists: $(Test-Path -LiteralPath $script:MachinePy -PathType Leaf)"
-Write-Evidence "port 4873 currently free: $(Test-PortFree -Port 4873) (todo-23 may squat it - QA uses a non-4873 port)"
-Write-Evidence "production 'PakageSync-Verdaccio' task present (must stay untouched): $($null -ne (Get-ScheduledTask -TaskName 'PakageSync-Verdaccio' -ErrorAction SilentlyContinue))"
+# Initialize all baseline variables BEFORE try so finally never touches nulls.
+$npmrcPath = ''
+$baselineNpmrcBytes = $null
+$baselineBakPresent = $false
+$baselineBakBytes = $null
+$baselineRegistry = $null
+$baselineMachineEnv = $null
+$baselineCaptured = $false
+$script:ProcessNpmRegPresent = (Test-Path Env:NPM_CONFIG_REGISTRY)
+$script:ProcessNpmRegValue = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Process')
 
 $restoreDone = $false
 $failed = $false
@@ -484,6 +557,30 @@ try {
         New-Item -ItemType Directory -Path (Join-Path $LandingRoot $d) -Force | Out-Null
     }
     New-Item -ItemType Directory -Path (Join-Path $script:StateDir 'verdaccio') -Force | Out-Null
+    $script:RunsDir = (Get-Item -LiteralPath (Join-Path $LandingRoot 'runs')).FullName
+
+    # --- baseline snapshot of A's machine npm state (INSIDE try; restore target) ---
+    $npmrcPath = Resolve-E2ENpmrcPath -Override $NpmrcPath
+    Assert-E2EFatal (Test-Path -LiteralPath $npmrcPath -PathType Leaf) 'builtin npmrc resolved' "($npmrcPath)"
+    $baselineNpmrcBytes = [System.IO.File]::ReadAllBytes($npmrcPath)
+    $baselineBakPresent = Test-Path -LiteralPath ($npmrcPath + '.osyncbak') -PathType Leaf
+    if ($baselineBakPresent) { $baselineBakBytes = [System.IO.File]::ReadAllBytes($npmrcPath + '.osyncbak') }
+    $baselineRegistry = Get-E2EFreshNpmRegistry
+    $baselineMachineEnv = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
+    $baselineCaptured = $true
+
+    Write-Evidence "===== todo 21 E2E pip + npm chain start: $([datetime]::UtcNow.ToString('o')) ====="
+    Write-Evidence "repo root (module source): $repo"
+    Write-Evidence "landing root: $LandingRoot"
+    Write-Evidence "evidence: $EvidencePath"
+    Write-Evidence "elevated: $isAdmin"
+    Write-Evidence "baseline builtin npmrc: '$npmrcPath' bytes=$($baselineNpmrcBytes.Length) content=[$([System.Text.Encoding]::UTF8.GetString($baselineNpmrcBytes).Replace("`r`n", ' / ').Replace("`n", ' / '))]"
+    Write-Evidence "baseline .osyncbak present: $baselineBakPresent"
+    Write-Evidence "baseline fresh 'npm config get registry' = '$baselineRegistry'"
+    Write-Evidence "baseline machine NPM_CONFIG_REGISTRY = '$baselineMachineEnv'"
+    Write-Evidence "baseline process NPM_CONFIG_REGISTRY present=$script:ProcessNpmRegPresent value='$script:ProcessNpmRegValue'"
+    Write-Evidence "port 4873 currently free: $(Test-PortFree -Port 4873) (todo-23 may squat it - QA uses a non-4873 port)"
+    Write-Evidence "production 'PakageSync-Verdaccio' task present (must stay untouched): $($null -ne (Get-ScheduledTask -TaskName 'PakageSync-Verdaccio' -ErrorAction SilentlyContinue))"
 
     # --- normalize to LONG path form (8.3 short-form gotcha, todo-18) ---
     $script:LandingRoot = (Get-Item -LiteralPath $script:LandingRoot).FullName
@@ -533,6 +630,11 @@ try {
     # --- import the module for integrity/apply checks ---
     Import-Module (Join-Path $repo 'src\OfflineSync.psd1') -Force
 
+    # Resolve python AFTER module import so Test-OSyncPythonInterpreter and
+    # Resolve-OSyncApplyPython (product logic) are available.
+    $script:MachinePy = Resolve-E2EPythonExe -Override $PythonExe
+    Write-Evidence "python interpreter for sandbox venv: $script:MachinePy"
+
     # --- config guards ---
     $c = Get-OSyncConfig -Path $script:ConfigOut
     Assert-E2EFatal ($c.role -eq 'A') 'cloned config role is A' "(got '$($c.role)')"
@@ -544,8 +646,12 @@ try {
     # are tool-root-relative INPUT manifests - never config.repoRoot) ---
     Copy-Item -LiteralPath (Join-Path $repo 'manifests') -Destination (Join-Path $script:LandingRoot 'manifests') -Recurse -Force
     $reqCopy = Join-Path $script:LandingRoot 'manifests\requirements.txt'
+    $npmListCopy = Join-Path $script:LandingRoot 'manifests\npm-packages.txt'
+    # Overwrite with explicit pinned fixtures - never depend on operator manifest lines.
+    [System.IO.File]::WriteAllText($reqCopy, "# Explicit E2E fixture`r`nsix==1.16.0`r`n", $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($npmListCopy, "# Explicit E2E fixture`r`nis-odd@3.0.1`r`n", $script:Utf8NoBom)
     Assert-E2EFatal (Test-Path -LiteralPath $reqCopy -PathType Leaf) 'fixture requirements staged under the test tool root'
-    Assert-E2EFatal (Test-Path -LiteralPath (Join-Path $script:LandingRoot 'manifests\npm-packages.txt') -PathType Leaf) 'fixture npm list staged under the test tool root'
+    Assert-E2EFatal (Test-Path -LiteralPath $npmListCopy -PathType Leaf) 'fixture npm list staged under the test tool root'
     Assert-E2EFatal (Test-Path -LiteralPath (Join-Path $script:LandingRoot 'manifests\runtime-winget.txt') -PathType Leaf) 'fixture runtime whitelist staged (npm engines cross-assertion)'
 
     # =====================================================================
@@ -559,10 +665,7 @@ try {
     $reqRound1 = 'six==1.16.0'
     $reqRound2 = 'six==1.17.0'
     $t0 = Get-Date
-    $reqText1 = [System.IO.File]::ReadAllText($reqCopy)
-    $newText1 = [regex]::Replace($reqText1, '(?m)^six==\d+\.\d+\.\d+$', $reqRound1)
-    if ($newText1 -ceq $reqText1) { throw "requirements edit failed - no 'six==x.y.z' line found in '$reqCopy'." }
-    [System.IO.File]::WriteAllText($reqCopy, $newText1, $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($reqCopy, ("# Explicit E2E fixture`r`n" + $reqRound1 + "`r`n"), $script:Utf8NoBom)
     Write-Evidence "requirements (round 1): set to $reqRound1"
     Assert-E2E ((Get-Content -LiteralPath $reqCopy -Raw) -match $reqRound1) 'round-1 requirements contains six==1.16.0'
 
@@ -604,10 +707,7 @@ try {
     # --- requirements bump: a NEW version of one package (the upgrade flow) ---
     Write-Evidence ""
     Write-Evidence "=== REQUIREMENTS BUMP: $reqRound1 -> $reqRound2 (new version) ==="
-    $reqText2 = [System.IO.File]::ReadAllText($reqCopy)
-    $newText2 = [regex]::Replace($reqText2, '(?m)^six==\d+\.\d+\.\d+$', $reqRound2)
-    if ($newText2 -ceq $reqText2) { throw "requirements bump failed - no 'six==x.y.z' line found in '$reqCopy'." }
-    [System.IO.File]::WriteAllText($reqCopy, $newText2, $script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($reqCopy, ("# Explicit E2E fixture`r`n" + $reqRound2 + "`r`n"), $script:Utf8NoBom)
     Assert-E2E ((Get-Content -LiteralPath $reqCopy -Raw) -match $reqRound2) 'round-2 requirements contains six==1.17.0'
 
     Write-Evidence ""
@@ -627,17 +727,8 @@ try {
     Write-Evidence "pip apply #2 result: status=$($rPip2.status) python=$($rPip2.pythonPath) packages=$($rPip2.packages)"
     Assert-E2EFatal ($rPip2.status -eq 'ok') 'pip apply #2 status ok' "(got '$($rPip2.status)')"
 
-    # Prove the --upgrade flag reached pip: the apply logs its install args
-    # (role A config -> <repoRoot>\logs JSONL).
-    $logsDir = Join-Path $script:RepoRoot 'logs'
-    $jsonl = @(Get-ChildItem -LiteralPath $logsDir -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)
-    $upgradeSeen = $false
-    foreach ($lf in $jsonl) {
-        $text = [System.IO.File]::ReadAllText($lf.FullName)
-        if ($text -match 'pip install args:.*--upgrade') { $upgradeSeen = $true; break }
-    }
-    Write-Evidence "JSONL logs show 'pip install args: ... --upgrade': $upgradeSeen"
-    Assert-E2EFatal $upgradeSeen '--upgrade flag present in the pip install args log'
+    # The upgrade contract is asserted via public state below (venv six version
+    # + state.pip), without cross-round JSONL log scans.
 
     $sixV2 = Get-E2EPipPackageVersion -Package 'six'
     Write-Evidence "venv pip list: six = '$sixV2'"
@@ -777,11 +868,13 @@ try {
         Write-Evidence "=== FAILURE: occupy QA port $($script:QaVerdaccioPort) -> npm apply errors naming the port ==="
         # stop our task's Verdaccio first (task State must be Ready for the
         # apply's pre-check to reach the port-occupied error)
-        $null = & schtasks.exe /End /TN $script:QaTaskName 2>&1
-        if (-not (Wait-E2EPortFree -Port $script:QaVerdaccioPort -TimeoutSeconds 25)) {
+        $stoppedForFail = Stop-E2EVerdaccioTaskAndWait -TaskName $script:QaTaskName -TimeoutSeconds 30
+        if (-not $stoppedForFail) {
             Stop-E2EListener -Port $script:QaVerdaccioPort
         }
-        Write-Evidence "QA verdaccio stopped; port $($script:QaVerdaccioPort) free: $(Test-PortFree -Port $script:QaVerdaccioPort)"
+        $taskReadyForFail = ((Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue).State -eq 'Ready')
+        Assert-E2E ($stoppedForFail -or ($taskReadyForFail -and (Test-PortFree -Port $script:QaVerdaccioPort))) 'QA verdaccio task Ready + port free before failure scenario'
+        Write-Evidence "QA verdaccio stopped; taskReady=$taskReadyForFail port $($script:QaVerdaccioPort) free: $(Test-PortFree -Port $script:QaVerdaccioPort)"
 
         $script:DummyPid = Start-Process -FilePath $script:MachinePy `
             -ArgumentList @('-m', 'http.server', [string]$script:QaVerdaccioPort, '--bind', '127.0.0.1') `
@@ -815,35 +908,51 @@ try {
         Assert-E2EFatal (Wait-E2EPortFree -Port $script:QaVerdaccioPort -TimeoutSeconds 20) 'QA port released after failure cleanup'
     }
     finally {
-        # QA task ALWAYS unregistered (also on failure)
-        if (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue) {
-            $null = & schtasks.exe /End /TN $script:QaTaskName 2>&1
-            Start-Sleep -Milliseconds 1500
-            Unregister-ScheduledTask -TaskName $script:QaTaskName -Confirm:$false
-            Write-Evidence "unregistered $($script:QaTaskName)"
+        # QA task ALWAYS unregistered (also on failure); condition-poll Ready + port free (no fixed sleep).
+        try {
+            if (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue) {
+                $taskStopped = Stop-E2EVerdaccioTaskAndWait -TaskName $script:QaTaskName -TimeoutSeconds 30
+                Assert-E2E $taskStopped 'inner cleanup: QA verdaccio task reached Ready and port free before unregister'
+                Unregister-ScheduledTask -TaskName $script:QaTaskName -Confirm:$false -ErrorAction Stop
+                Write-Evidence "unregistered $($script:QaTaskName)"
+            }
+            # belt and braces: kill any straggler the task left on the QA port
+            Stop-E2EListener -Port $script:QaVerdaccioPort
+            Assert-E2E ($null -eq (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue)) 'QA verdaccio task unregistered'
         }
-        # belt and braces: kill any straggler the task left on the QA port
-        Stop-E2EListener -Port $script:QaVerdaccioPort
-        Assert-E2E ($null -eq (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue)) 'QA verdaccio task unregistered'
+        catch {
+            Assert-E2E $false 'inner cleanup: QA verdaccio task cleanup threw' "($($_.Exception.Message))"
+        }
     }
 
     # =====================================================================
-    # FINAL FULL-SUITE PESTER (both shells)
+    # FINAL FULL-SUITE PESTER (both shells, opt-in)
     # =====================================================================
-    if (-not $SkipPesterFinal) {
+    if ($RunFullRegression) {
         Write-Evidence ""
         Write-Evidence "========== FULL PESTER SUITE (both shells) =========="
         # NOTE: with Start-Process -RedirectStandardOutput, Pester 5.9.1 does
         # NOT emit the 'Tests Passed: X, Failed: Y' console summary into the
         # redirected stdout (only the -PassThru object dump appears). The
-        # runner therefore writes a machine-readable result line to a file.
+        # runner therefore writes a machine-readable result line to a file
+        # and exits non-zero on failure or an empty test run.
         $ps51Result = Join-Path $script:RunsDir 'pester-ps51.result'
         $pwshResult = Join-Path $script:RunsDir 'pester-pwsh.result'
         $runner51 = Join-Path $script:RunsDir 'run-pester-ps51.ps1'
         $runnerPwsh = Join-Path $script:RunsDir 'run-pester-pwsh.ps1'
         $runnerBody = @"
-`$r = Invoke-Pester 'tests\' -PassThru
-[System.IO.File]::WriteAllText('__RESULT__', "Passed=`$(`$r.PassedCount) Failed=`$(`$r.FailedCount)`r`n", (New-Object System.Text.UTF8Encoding(`$false)))
+`$ErrorActionPreference = 'Stop'
+try {
+    `$pesterDirs = @(`Get-Module -Name Pester -ListAvailable | Where-Object { `$_.Version -ge [version]'5.0.0' } | Sort-Object Version -Descending | ForEach-Object { `$_.ModuleBase }) + @((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules\Pester\5.9.1'))
+    foreach (`$pd in `$pesterDirs) { if ((Test-Path -LiteralPath (Join-Path `$pd 'Pester.psd1')) -and (Test-Path -LiteralPath (Join-Path `$pd 'Pester.ps1'))) { Import-Module (Join-Path `$pd 'Pester.psd1') -Force; break } }
+    `$r = Invoke-Pester 'tests\' -PassThru
+    [System.IO.File]::WriteAllText('__RESULT__', "Passed=`$(`$r.PassedCount) Failed=`$(`$r.FailedCount)`r`n", (New-Object System.Text.UTF8Encoding(`$false)))
+    if (`$r.FailedCount -gt 0 -or `$r.PassedCount -le 0) { exit 1 } else { exit 0 }
+}
+catch {
+    Write-Error `$_.Exception.Message
+    exit 1
+}
 "@
         [System.IO.File]::WriteAllText($runner51, $runnerBody.Replace('__RESULT__', $ps51Result), $script:Utf8NoBom)
         [System.IO.File]::WriteAllText($runnerPwsh, $runnerBody.Replace('__RESULT__', $pwshResult), $script:Utf8NoBom)
@@ -887,11 +996,12 @@ try {
         }
     }
     else {
-        Write-Evidence "SKIP: final full Pester suite (-SkipPesterFinal)"
+        Write-Evidence "SKIP: final full Pester suite (default off; pass -RunFullRegression to enable)"
     }
 }
 catch {
     $failed = $true
+    $script:FailCount++
     $err = $_.Exception.Message
     Write-Evidence "E2E FATAL: $err"
     Write-Evidence ($_.ScriptStackTrace)
@@ -899,67 +1009,121 @@ catch {
 finally {
     # =====================================================================
     # RESTORE A's machine npm state + cleanup (ALWAYS, even on failure)
+    # Every step catches its own errors so DoneFile + non-zero exit always run.
     # =====================================================================
     Write-Evidence ""
     Write-Evidence "========== CLEANUP / RESTORE =========="
 
-    # 1. stop + delete the QA verdaccio task (idempotent)
-    if (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue) {
-        $null = & schtasks.exe /End /TN $script:QaTaskName 2>&1
-        Start-Sleep -Milliseconds 1500
-        Unregister-ScheduledTask -TaskName $script:QaTaskName -Confirm:$false
-        Write-Evidence "QA task $($script:QaTaskName) unregistered"
-    }
-    # 2. kill any straggler on the QA port (verdaccio / dummy)
-    Stop-E2EListener -Port $script:QaVerdaccioPort
-    if ($null -ne $script:DummyPid) {
-        try { Stop-Process -Id $script:DummyPid.Id -Force -ErrorAction SilentlyContinue } catch { }
-        $script:DummyPid = $null
-    }
-
-    # 3. restore the builtin npmrc from its pre-run bytes (exact) and remove
-    #    the .osyncbak IF we created it (baseline had none)
+    # 1. stop + delete the QA verdaccio task (idempotent, condition-polled)
     try {
-        [System.IO.File]::WriteAllBytes($npmrcPath, $baselineNpmrcBytes)
-        if (-not $baselineBakPresent -and (Test-Path -LiteralPath ($npmrcPath + '.osyncbak') -PathType Leaf)) {
-            Remove-Item -LiteralPath ($npmrcPath + '.osyncbak') -Force -ErrorAction SilentlyContinue
+        if (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue) {
+            $taskStopped = Stop-E2EVerdaccioTaskAndWait -TaskName $script:QaTaskName -TimeoutSeconds 30
+            Assert-E2E $taskStopped 'cleanup: QA verdaccio task Ready and port free before unregister'
+            Unregister-ScheduledTask -TaskName $script:QaTaskName -Confirm:$false -ErrorAction Stop
+            Write-Evidence "QA task $($script:QaTaskName) unregistered"
         }
-        Write-Evidence "builtin npmrc restored to baseline bytes ($($baselineNpmrcBytes.Length) bytes); .osyncbak handled"
-        $restoredText = [System.IO.File]::ReadAllText($npmrcPath)
-        $restoredOk = ($restoredText -ceq [System.Text.Encoding]::UTF8.GetString($baselineNpmrcBytes))
-        Write-Evidence "npmrc restored content match: $restoredOk  content=[$($restoredText.Replace("`r`n", ' / ').Replace("`n", ' / '))]"
-        Assert-E2E $restoredOk 'builtin npmrc byte-restored to the pre-run state'
+        Stop-E2EListener -Port $script:QaVerdaccioPort
+        Assert-E2E ($null -eq (Get-ScheduledTask -TaskName $script:QaTaskName -ErrorAction SilentlyContinue)) 'cleanup: QA verdaccio task absent'
     }
     catch {
-        Write-Evidence "npmrc restore failed: $($_.Exception.Message)"
-        Assert-E2E $false 'builtin npmrc byte-restored to the pre-run state'
+        Assert-E2E $false 'cleanup: QA verdaccio task cleanup succeeded' "($($_.Exception.Message))"
     }
 
-    # 4. machine env var: restore the baseline value (baseline was empty -> remove)
+    # 2. kill any straggler on the QA port (verdaccio / dummy) or leftover dummy
     try {
-        [Environment]::SetEnvironmentVariable('NPM_CONFIG_REGISTRY', $baselineMachineEnv, 'Machine')
-        $envNow = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
-        Write-Evidence "machine NPM_CONFIG_REGISTRY after restore = '$envNow' (baseline '$baselineMachineEnv')"
-        Assert-E2E ($envNow -ceq $baselineMachineEnv) 'machine NPM_CONFIG_REGISTRY restored to baseline'
+        Stop-E2EListener -Port $script:QaVerdaccioPort
+        if ($null -ne $script:DummyPid) {
+            Stop-Process -Id $script:DummyPid.Id -Force -ErrorAction SilentlyContinue
+            $script:DummyPid = $null
+        }
     }
     catch {
-        Write-Evidence "machine env restore failed: $($_.Exception.Message)"
-        Assert-E2E $false 'machine NPM_CONFIG_REGISTRY restored to baseline'
+        Write-Evidence "cleanup straggler note: $($_.Exception.Message)"
     }
 
-    # 5. driver-process env var must be clear
-    Remove-Item Env:NPM_CONFIG_REGISTRY -ErrorAction SilentlyContinue
+    # 3. restore builtin npmrc + .osyncbak ONLY after baseline backup succeeded
+    if ($baselineCaptured -and $null -ne $baselineNpmrcBytes -and -not [string]::IsNullOrWhiteSpace($npmrcPath)) {
+        try {
+            [byte[]]$origBytes = [byte[]]$baselineNpmrcBytes
+            [byte[]]$curBytes = [System.IO.File]::ReadAllBytes($npmrcPath)
+            if (-not ([System.Linq.Enumerable]::SequenceEqual($curBytes, $origBytes))) {
+                [System.IO.File]::WriteAllBytes($npmrcPath, $origBytes)
+            }
+            $bakPath = $npmrcPath + '.osyncbak'
+            if ($baselineBakPresent) {
+                [byte[]]$origBak = [byte[]]$baselineBakBytes
+                [byte[]]$curBak = [byte[]]@()
+                if (Test-Path -LiteralPath $bakPath -PathType Leaf) { $curBak = [System.IO.File]::ReadAllBytes($bakPath) }
+                if (-not ([System.Linq.Enumerable]::SequenceEqual($curBak, $origBak))) {
+                    [System.IO.File]::WriteAllBytes($bakPath, $origBak)
+                }
+            }
+            elseif (Test-Path -LiteralPath $bakPath -PathType Leaf) {
+                Remove-Item -LiteralPath $bakPath -Force -ErrorAction Stop
+            }
+            $nowBytes = [System.IO.File]::ReadAllBytes($npmrcPath)
+            $restoredOk = [System.Linq.Enumerable]::SequenceEqual($nowBytes, $origBytes)
+            $bakOk = ($baselineBakPresent -eq (Test-Path -LiteralPath $bakPath -PathType Leaf))
+            if ($bakOk -and $baselineBakPresent) {
+                $bakOk = [System.Linq.Enumerable]::SequenceEqual([System.IO.File]::ReadAllBytes($bakPath), [byte[]]$origBak)
+            }
+            Assert-E2E $restoredOk 'builtin npmrc byte-restored to the pre-run state'
+            Assert-E2E $bakOk '.osyncbak presence/bytes restored to the pre-run state'
+        }
+        catch {
+            Write-Evidence "npmrc restore failed: $($_.Exception.Message)"
+            Assert-E2E $false 'builtin npmrc byte-restored to the pre-run state'
+        }
 
-    # 6. fresh-process registry back to baseline
-    $finalReg = Get-E2EFreshNpmRegistry
-    Write-Evidence "fresh 'npm config get registry' after restore = '$finalReg' (baseline '$baselineRegistry')"
-    Assert-E2E ($finalReg -ceq $baselineRegistry) 'fresh npm config get registry == baseline after restore'
+        # 4. machine env var: restore the baseline value (baseline was null/empty -> remove)
+        try {
+            [Environment]::SetEnvironmentVariable('NPM_CONFIG_REGISTRY', $baselineMachineEnv, 'Machine')
+            $envNow = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
+            Write-Evidence "machine NPM_CONFIG_REGISTRY after restore = '$envNow' (baseline '$baselineMachineEnv')"
+            Assert-E2E ([string]::Equals($envNow, $baselineMachineEnv, [StringComparison]::Ordinal)) 'machine NPM_CONFIG_REGISTRY restored to baseline'
+        }
+        catch {
+            Write-Evidence "machine env restore failed: $($_.Exception.Message)"
+            Assert-E2E $false 'machine NPM_CONFIG_REGISTRY restored to baseline'
+        }
+
+        # 6. fresh-process registry back to baseline
+        try {
+            $finalReg = Get-E2EFreshNpmRegistry
+            Write-Evidence "fresh 'npm config get registry' after restore = '$finalReg' (baseline '$baselineRegistry')"
+            Assert-E2E ($finalReg -ceq $baselineRegistry) 'fresh npm config get registry == baseline after restore'
+        }
+        catch {
+            Assert-E2E $false 'fresh npm config get registry check succeeded' "($($_.Exception.Message))"
+        }
+    }
+    else {
+        Write-Evidence 'baseline snapshot was never captured - skipped machine npmrc/env restore assertions (main failure already counted)'
+    }
+
+    # 5. driver-process env var restored to its exact pre-run presence/value
+    try {
+        if ($script:ProcessNpmRegPresent) { $env:NPM_CONFIG_REGISTRY = $script:ProcessNpmRegValue }
+        else { Remove-Item Env:NPM_CONFIG_REGISTRY -ErrorAction SilentlyContinue }
+        $procPresentNow = (Test-Path Env:NPM_CONFIG_REGISTRY)
+        $procOk = ($procPresentNow -eq $script:ProcessNpmRegPresent)
+        if ($procOk -and $script:ProcessNpmRegPresent) { $procOk = ($env:NPM_CONFIG_REGISTRY -ceq $script:ProcessNpmRegValue) }
+        Assert-E2E $procOk 'process NPM_CONFIG_REGISTRY restored to pre-run presence/value'
+    }
+    catch {
+        Assert-E2E $false 'process NPM_CONFIG_REGISTRY restore succeeded' "($($_.Exception.Message))"
+    }
 
     # 7. remove the landing dir (MAX_PATH-safe)
     if (-not $KeepArtifacts) {
-        Write-Evidence "self-cleanup: removing landing dir $LandingRoot"
-        Remove-E2ETree -Path $LandingRoot
-        Write-Evidence "landing dir removed: $(-not (Test-Path -LiteralPath $LandingRoot))"
+        try {
+            Write-Evidence "self-cleanup: removing landing dir $LandingRoot"
+            Remove-E2ETree -Path $LandingRoot
+            Assert-E2E (-not (Test-Path -LiteralPath $LandingRoot)) 'landing dir removed' "($LandingRoot)"
+        }
+        catch {
+            Assert-E2E $false 'landing dir cleanup succeeded' "($($_.Exception.Message))"
+        }
     }
     else {
         Write-Evidence "KeepArtifacts set - landing dir retained: $LandingRoot"
@@ -969,16 +1133,21 @@ finally {
 }
 
 # ---------------------------------------------------------------------------
-# wrap-up
+# wrap-up (after finally cleanup + restore assertions)
 # ---------------------------------------------------------------------------
 $overall = ($script:FailCount -eq 0) -and (-not $failed)
+$exitCode = 1
+if ($overall) { $exitCode = 0 }
 Write-Evidence ""
 Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$($script:PassCount) fail=$($script:FailCount)) ====="
 Write-Evidence "restore completed: $restoreDone"
 
 try {
-    [System.IO.File]::WriteAllText($DoneFile, "EXIT=$(if ($overall) { 0 } else { 1 })`r`n", $script:Utf8NoBom)
+    Write-E2EDoneFile -Path $DoneFile -ExitCode $exitCode
 }
-catch { }
+catch {
+    Write-Error "failed to write DoneFile '$DoneFile': $($_.Exception.Message)"
+    exit 1
+}
 
-exit $(if ($overall) { 0 } else { 1 })
+exit $exitCode

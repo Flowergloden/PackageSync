@@ -40,18 +40,23 @@ Describe 'OSync HttpServer integration' {
         function Send-OsyncRawRequest {
             param([int]$Port, [string]$RequestText)
             $client = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+            $client.ReceiveTimeout = 8000
+            $client.SendTimeout = 8000
+            $reader = $null
             try {
                 $stream = $client.GetStream()
+                $stream.ReadTimeout = 8000
+                $stream.WriteTimeout = 8000
                 $bytes = [System.Text.Encoding]::ASCII.GetBytes($RequestText)
                 $stream.Write($bytes, 0, $bytes.Length)
                 $stream.Flush()
                 $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII)
                 $firstLine = $reader.ReadLine()
-                while ($reader.ReadLine() -ne $null) { }   # drain response
-                $reader.Dispose()
+                while ($reader.ReadLine() -ne $null) { }   # drain response (bounded by ReadTimeout + Connection: close)
                 return $firstLine
             }
             finally {
+                if ($null -ne $reader) { $reader.Dispose() }
                 $client.Close()
             }
         }
@@ -96,7 +101,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'Start returns a handle with listener metadata' {
+    It 'Start returns a handle with listener metadata' -Tag Medium {
         $script:server.Port | Should -Be $script:port
         $script:server.Root | Should -Be ([System.IO.Path]::GetFullPath($script:root))
         $script:server.Prefix | Should -Be "http://127.0.0.1:$($script:port)/"
@@ -104,7 +109,7 @@ Describe 'OSync HttpServer integration' {
         $script:server.Listener.IsListening | Should -BeTrue
     }
 
-    It 'GET of a ~5MB file returns 200, octet-stream, identical sha256' {
+    It 'GET of a ~5MB file returns 200, octet-stream, identical sha256' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $resp = $client.GetAsync($script:baseUrl + 'big.bin').Result
@@ -121,7 +126,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'HEAD returns 200 with correct Content-Length and empty body' {
+    It 'HEAD returns 200 with correct Content-Length and empty body' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Head, $script:baseUrl + 'big.bin')
@@ -136,7 +141,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'Range bytes=0-99 returns 206 with exactly 100 correct bytes' {
+    It 'Range bytes=0-99 returns 206 with exactly 100 correct bytes' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $script:baseUrl + 'big.bin')
@@ -155,7 +160,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'Range bytes=100- (open-ended) returns 206 with the remaining bytes' {
+    It 'Range bytes=100- (open-ended) returns 206 with the remaining bytes' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $script:baseUrl + 'big.bin')
@@ -169,7 +174,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'Range bytes=-100 (suffix) returns the last 100 bytes' {
+    It 'Range bytes=-100 (suffix) returns the last 100 bytes' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $script:baseUrl + 'big.bin')
@@ -187,7 +192,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'Range beyond EOF returns 416' {
+    It 'Range beyond EOF returns 416' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $script:baseUrl + 'big.bin')
@@ -200,7 +205,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'dot-segment traversal attempts are rejected (400 guard / 403 HTTP.sys edge)' {
+    It 'dot-segment traversal attempts are rejected (400 guard / 403 HTTP.sys edge)' -Tag Medium {
         # Literal and percent-encoded dot segments are rejected by HTTP.sys
         # itself with 403 before HttpListener ever delivers the request to us.
         # Our own guard returns 400 for anything that does reach it. Both are
@@ -218,7 +223,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'decoded escape sequences (colon / drive letter) return 400 from the guard' {
+    It 'decoded escape sequences (colon / drive letter) return 400 from the guard' -Tag Medium {
         # These forms pass HTTP.sys but decode to paths that escape the root
         # (ADS separator, drive-relative path) - our handler must answer 400.
         $requests = @(
@@ -232,7 +237,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'non-GET/HEAD methods return 405' {
+    It 'non-GET/HEAD methods return 405' -Tag Medium {
         foreach ($m in @('POST', 'PUT', 'DELETE')) {
             $reqText = "$m /big.bin HTTP/1.1`r`nHost: 127.0.0.1`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
             $statusLine = Send-OsyncRawRequest -Port $script:port -RequestText $reqText
@@ -240,7 +245,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'percent-encoded filename containing space, # and + resolves correctly' {
+    It 'percent-encoded filename containing space, # and + resolves correctly' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $url = $script:baseUrl + 'winget%20pk%20g%231%2Bv2.bin'
@@ -254,7 +259,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'missing file returns 404' {
+    It 'missing file returns 404' -Tag Medium {
         $client = [System.Net.Http.HttpClient]::new()
         try {
             $resp = $client.GetAsync($script:baseUrl + 'nope.bin').Result
@@ -265,7 +270,7 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'Start fails with the port number in the message when the port is already in use' {
+    It 'Start fails with the port number in the message when the port is already in use' -Tag Medium {
         $blocker = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         $blocker.Start()
         $busyPort = ([System.Net.IPEndPoint]$blocker.LocalEndpoint).Port
@@ -278,29 +283,42 @@ Describe 'OSync HttpServer integration' {
         }
     }
 
-    It 'rejects non-loopback bind addresses' {
+    It 'rejects non-loopback bind addresses' -Tag Medium {
         { Start-OSyncHttpServer -Root $script:root -Port 12345 -Bind 0.0.0.0 } | Should -Throw
     }
 
-    It 'rejects a non-existent root directory' {
+    It 'rejects a non-existent root directory' -Tag Medium {
         { Start-OSyncHttpServer -Root (Join-Path $script:root 'does-not-exist') -Port 12345 } | Should -Throw
     }
 
-    It 'Stop is idempotent and leaves no listener behind' {
-        Stop-OSyncHttpServer -Handle $script:server
-        Stop-OSyncHttpServer -Handle $script:server
-        $script:server.IsStopped | Should -BeTrue
-        $script:server.Listener.IsListening | Should -BeFalse
-
-        # A second server can immediately take the same port.
-        $again = Start-OSyncHttpServer -Root $script:root -Bind 127.0.0.1 -Port $script:port
+    It 'Stop is idempotent and leaves no listener behind' -Tag Medium {
+        # Use an independent server handle + port so the BeforeAll shared
+        # $script:server is never disturbed.
+        $ownRoot = Join-Path $TestDrive 'http-lifecycle-root'
+        New-Item -ItemType Directory -Path $ownRoot -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $ownRoot 'ping.txt') -Value 'pong' -Encoding ASCII
+        $ownPort = Get-OsyncFreePort
+        $ownServer = Start-OSyncHttpServer -Root $ownRoot -Bind 127.0.0.1 -Port $ownPort
         try {
-            $again.Listener.IsListening | Should -BeTrue
+            Stop-OSyncHttpServer -Handle $ownServer
+            Stop-OSyncHttpServer -Handle $ownServer
+            $ownServer.IsStopped | Should -BeTrue
+            $ownServer.Listener.IsListening | Should -BeFalse
+
+            # A second server can immediately take the same port.
+            $again = Start-OSyncHttpServer -Root $ownRoot -Bind 127.0.0.1 -Port $ownPort
+            try {
+                $again.Listener.IsListening | Should -BeTrue
+            }
+            finally {
+                Stop-OSyncHttpServer -Handle $again
+            }
         }
         finally {
-            Stop-OSyncHttpServer -Handle $again
-            # Restart the original for any remaining tests; AfterAll stops it.
-            $script:server = Start-OSyncHttpServer -Root $script:root -Bind 127.0.0.1 -Port $script:port
+            Stop-OSyncHttpServer -Handle $ownServer
         }
+        # Shared server from BeforeAll is still running and serving.
+        $script:server.IsStopped | Should -BeFalse
+        $script:server.Listener.IsListening | Should -BeTrue
     }
 }

@@ -37,17 +37,17 @@ Describe 'ApplyOrchestrator: mode selection' {
         . (Join-Path $PSScriptRoot '..\src\lib\ApplyOrchestrator.ps1')
     }
 
-    It 'derives dotfiles mode from a dotfiles-only -Category' {
+    It 'derives dotfiles mode from a dotfiles-only -Category' -Tag Fast {
         Get-OSyncApplyMode -Category @('dotfiles') | Should -Be 'dotfiles'
     }
 
-    It 'derives packages mode from an empty / multi / non-dotfiles -Category' {
+    It 'derives packages mode from an empty / multi / non-dotfiles -Category' -Tag Fast {
         Get-OSyncApplyMode -Category @() | Should -Be 'packages'
         Get-OSyncApplyMode -Category @('winget') | Should -Be 'packages'
         Get-OSyncApplyMode -Category @('winget', 'pip', 'npm', 'dotfiles') | Should -Be 'packages'
     }
 
-    It 'throws on an unknown category' {
+    It 'throws on an unknown category' -Tag Fast {
         $err = $null
         try { Get-OSyncApplyMode -Category @('winget', 'bogus') } catch { $err = $_.Exception.Message }
         $err | Should -Not -BeNullOrEmpty
@@ -147,6 +147,25 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
             $null = Write-OSyncApplyVerifiedMarker -Bw $gen -ExportedAtUtc $Ts
             return $gen
         }
+
+        $script:LastBumpedIndexDt = $null
+        $script:BumpIndexTs = {
+            param([string]$Root, [int]$Seconds = 10)
+            $p = Join-Path $Root 'index.json'
+            $text = [System.IO.File]::ReadAllText($p)
+            $idx = $text | ConvertFrom-Json
+            $old = [string]$idx.exportedAtUtc
+            $dt = [DateTime]::ParseExact($old, 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture,
+                ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+            if ($null -ne $script:LastBumpedIndexDt -and $dt -le $script:LastBumpedIndexDt) {
+                $dt = $script:LastBumpedIndexDt
+            }
+            $next = $dt.AddSeconds($Seconds)
+            $script:LastBumpedIndexDt = $next
+            $new = $next.ToString('yyyyMMddTHHmmssZ')
+            [System.IO.File]::WriteAllText($p, $text.Replace($old, $new), (New-Object System.Text.UTF8Encoding($false)))
+            return $new
+        }
     }
 
     BeforeEach {
@@ -155,6 +174,12 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         # the real functions on a $TestDrive path).
         Mock Test-OSyncLandingReadyForRefresh { $false }
         Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $true; Missing = @() } }
+        Mock Invoke-OSyncRobocopy {
+            param($Source, $Destination, $ExtraArgs)
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force -ErrorAction Stop
+            return 1
+        }
         $script:ApplyCalls = @()
         Mock Invoke-OSyncWingetApply { param($WorkDir, $Config) $script:ApplyCalls += "winget:$WorkDir"; return [pscustomobject]@{ status = 'ok'; category = 'winget' } }
         Mock Invoke-OSyncPipApply { param($WorkDir, $Config) $script:ApplyCalls += "pip:$WorkDir"; return [pscustomobject]@{ status = 'ok'; category = 'pip' } }
@@ -162,7 +187,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         Mock Invoke-OSyncDotfilesApply { param($WorkDir, $Config) $script:ApplyCalls += "dotfiles:$WorkDir"; return [pscustomobject]@{ status = 'ok'; category = 'dotfiles' } }
     }
 
-    It 'builds a verified generation and applies pending categories, stamping lastApplied' {
+    It 'builds a verified generation and applies pending categories, stamping lastApplied' -Tag Fast {
         $repo = Join-Path $TestDrive 'r1'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's1'
@@ -189,7 +214,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $state.lastApplied.dotfiles | Should -BeNullOrEmpty
     }
 
-    It 'skips the whole round when nothing is pending (no work copy, no apply)' {
+    It 'skips the whole round when nothing is pending (no work copy, no apply)' -Tag Fast {
         $repo = Join-Path $TestDrive 'r2'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's2'
@@ -220,7 +245,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $gens.Count | Should -Be 1
     }
 
-    It 'NO-OPs the same generation without revalidating package installation or scope' {
+    It 'NO-OPs the same generation without revalidating package installation or scope' -Tag Fast {
         $repo = Join-Path $TestDrive 'r2-local-record'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's2-local-record'
@@ -240,7 +265,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         Should -Invoke Get-OSyncWingetInstalledScope -Times 0 -Scope It
     }
 
-    It 'skips equivalent content without winget, ARP or AppX validation' {
+    It 'skips equivalent content without winget, ARP or AppX validation' -Tag Fast {
         $repo = Join-Path $TestDrive 'r2-equivalent-local-record'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's2-equivalent-local-record'
@@ -250,8 +275,8 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $null = Invoke-OSyncApply -Config $cfg -Category @('dotfiles')
         Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version 'different-version' `
             -Sha256 'different-sha' -Config $cfg | Out-Null
-        Start-Sleep -Milliseconds 1100
         $null = Publish-OSyncIndex -StagingDir $repo
+        $null = & $script:BumpIndexTs $repo 10
         Mock Resolve-OSyncWingetExePath { throw 'winget resolution must not run for equivalent content' }
         Mock Get-OSyncWingetInstalledScope { throw 'live validation must not run for equivalent content' }
         $script:ApplyCalls = @()
@@ -265,7 +290,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         Should -Invoke Get-OSyncWingetInstalledScope -Times 0 -Scope It
     }
 
-    It 'recognizes a DEFERRED winget round: lastApplied untouched, other categories continue, outcome is deferred (not ok, not failed)' {
+    It 'recognizes a DEFERRED winget round: lastApplied untouched, other categories continue, outcome is deferred (not ok, not failed)' -Tag Fast {
         $repo = Join-Path $TestDrive 'r2-deferred'
         $ts1 = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's2-deferred'
@@ -275,8 +300,8 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $null = Invoke-OSyncApply -Config $cfg -Category @('dotfiles')
         [System.IO.File]::WriteAllText((Join-Path $repo 'winget\7zip.7zip\p.yaml'), "PackageVersion: 26.03`r`n", (New-Object System.Text.UTF8Encoding($true)))
         $null = New-OSyncFilesManifest -Dir (Join-Path $repo 'winget')
-        Start-Sleep -Milliseconds 1100
         $null = Publish-OSyncIndex -StagingDir $repo
+        $null = & $script:BumpIndexTs $repo 10
         Mock Invoke-OSyncWingetApply {
             return [pscustomobject]@{
                 status     = 'deferred'
@@ -298,7 +323,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $state.lastApplied.npm | Should -Be $ts1
     }
 
-    It 'passes -NonInteractive through to the winget apply (scheduled-task semantics)' {
+    It 'passes -NonInteractive through to the winget apply (scheduled-task semantics)' -Tag Fast {
         $repo = Join-Path $TestDrive 'r2-noninteractive'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's2-noninteractive'
@@ -306,8 +331,8 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         & $script:SeedBootstrapped $cfg $repo
         Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' `
             -Sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' -Config $cfg | Out-Null
-        Start-Sleep -Milliseconds 1100
         $null = Publish-OSyncIndex -StagingDir $repo
+        $null = & $script:BumpIndexTs $repo 10
         Mock Resolve-OSyncWingetExePath { 'C:\fake\winget.exe' }
         Mock Get-OSyncWingetInstalledScope {
             return [pscustomobject]@{ Id = '7zip.7zip'; Status = 'not-installed'; User = 'absent'; Machine = 'absent' }
@@ -325,15 +350,15 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
 
         [System.IO.File]::WriteAllText((Join-Path $repo 'winget\7zip.7zip\p.yaml'), "PackageVersion: 26.04`r`n", (New-Object System.Text.UTF8Encoding($true)))
         $null = New-OSyncFilesManifest -Dir (Join-Path $repo 'winget')
-        Start-Sleep -Milliseconds 1100
         $null = Publish-OSyncIndex -StagingDir $repo
+        $null = & $script:BumpIndexTs $repo 10
         $script:niValues = @()
         $null = Invoke-OSyncApply -Config $cfg -Category @('winget')
         $script:niValues.Count | Should -Be 1
         $script:niValues[0] | Should -Be $false
     }
 
-    It 'distinguishes deferred from a HARD failure (status failed maps to category failed, not deferred)' {
+    It 'distinguishes deferred from a HARD failure (status failed maps to category failed, not deferred)' -Tag Fast {
         $repo = Join-Path $TestDrive 'r2-hardfail'
         $ts1 = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's2-hardfail'
@@ -343,8 +368,8 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $null = Invoke-OSyncApply -Config $cfg -Category @('dotfiles')
         [System.IO.File]::WriteAllText((Join-Path $repo 'winget\7zip.7zip\p.yaml'), "PackageVersion: 26.03`r`n", (New-Object System.Text.UTF8Encoding($true)))
         $null = New-OSyncFilesManifest -Dir (Join-Path $repo 'winget')
-        Start-Sleep -Milliseconds 1100
         $null = Publish-OSyncIndex -StagingDir $repo
+        $null = & $script:BumpIndexTs $repo 10
         Mock Invoke-OSyncWingetApply { return [pscustomobject]@{ status = 'failed'; category = 'winget' } }
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget', 'pip', 'npm')
@@ -355,7 +380,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $state.lastApplied.winget | Should -Be $ts1
     }
 
-    It 'judges ALL enabled categories when building the work copy (narrow -Category)' {
+    It 'judges ALL enabled categories when building the work copy (narrow -Category)' -Tag Fast {
         $repo = Join-Path $TestDrive 'r3'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's3'
@@ -378,7 +403,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $result.categories['dotfiles'].status | Should -Be 'not-requested'
     }
 
-    It 'isolates per-category failures - one failure never blocks the others' {
+    It 'isolates per-category failures - one failure never blocks the others' -Tag Fast {
         $repo = Join-Path $TestDrive 'r4'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's4'
@@ -398,7 +423,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $state.lastApplied.pip | Should -BeNullOrEmpty
     }
 
-    It 'skips the whole round when the runtime category is not OK' {
+    It 'skips the whole round when the runtime category is not OK' -Tag Fast {
         $repo = Join-Path $TestDrive 'r5'
         $null = & $script:NewRepo $repo
         # Remove the runtime trust manifest AFTER publishing -> runtime Missing.
@@ -415,7 +440,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'work')) | Should -Be $false
     }
 
-    It 'skips the whole round when the trust root is invalid' {
+    It 'skips the whole round when the trust root is invalid' -Tag Fast {
         $repo = Join-Path $TestDrive 'r6'
         $null = & $script:NewRepo $repo
         [System.IO.File]::WriteAllText((Join-Path $repo 'index.json'), 'not json{')
@@ -429,7 +454,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $script:ApplyCalls | Should -BeNullOrEmpty
     }
 
-    It 'deletes the whole generation when the re-verification fails' {
+    It 'deletes the whole generation when the re-verification fails' -Tag Fast {
         $repo = Join-Path $TestDrive 'r7'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's7'
@@ -445,23 +470,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $script:ApplyCalls | Should -BeNullOrEmpty
     }
 
-    It 're-verification catches a corrupted copied file (real verify)' {
-        $repo = Join-Path $TestDrive 'r8'
-        $ts = & $script:NewRepo $repo
-        $stateDir = Join-Path $TestDrive 's8'
-        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
-        $gen = New-OSyncApplyGeneration -Config $cfg -RepoRoot $repo -ExportedAtUtc $ts -OkCategories @('winget', 'pip', 'npm', 'dotfiles')
-        # Flip a byte inside the COPIED winget manifest -> verify must fail.
-        $target = Join-Path $gen 'winget\packages.txt'
-        [System.IO.File]::WriteAllText($target, "tampered`r`n")
-
-        $err = $null
-        try { $null = Test-OSyncApplyWorkCopy -Bw $gen } catch { $err = $_.Exception.Message }
-        $err | Should -Not -BeNullOrEmpty
-        $err | Should -BeLike '*winget*'
-    }
-
-    It 're-verification catches a corrupted runtime payload and the whole generation is deleted' {
+    It 're-verification catches a corrupted runtime payload and the whole generation is deleted' -Tag Fast {
         $repo = Join-Path $TestDrive 'r10'
         $ts = & $script:NewRepo $repo
         # Add a chezmoi.exe payload to the runtime category and re-publish the
@@ -497,7 +506,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         $script:ApplyCalls | Should -BeNullOrEmpty
     }
 
-    It 'WhatIf produces a per-category report with ZERO changes' {
+    It 'WhatIf produces a per-category report with ZERO changes' -Tag Fast {
         $repo = Join-Path $TestDrive 'r9'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's9'
@@ -524,7 +533,7 @@ Describe 'ApplyOrchestrator: packages round - work copy + apply' {
         (Get-OSyncFileSha256 -Path $stateFile) | Should -Be $before
     }
 
-    It 'WhatIf uses local version/scope records with ZERO winget, uninstall, install or sudo calls' {
+    It 'WhatIf uses local version/scope records with ZERO winget, uninstall, install or sudo calls' -Tag Fast {
         $repo = Join-Path $TestDrive 'r9-local-plan'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 's9-local-plan'
@@ -606,12 +615,18 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         Mock Test-OSyncLandingReadyForRefresh { $false }
         Mock Resolve-OSyncRuntimeExecutable { return 'C:\fake\runtime.exe' }
         Mock Test-OSyncRuntimeCommand { $true } -ParameterFilter { $Path -eq 'C:\fake\runtime.exe' }
+        Mock Invoke-OSyncRobocopy {
+            param($Source, $Destination, $ExtraArgs)
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force -ErrorAction Stop
+            return 1
+        }
         Mock Invoke-OSyncWingetApply { param($WorkDir, $Config) return [pscustomobject]@{ status = 'ok' } }
         Mock Invoke-OSyncPipApply { param($WorkDir, $Config) return [pscustomobject]@{ status = 'ok' } }
         Mock Invoke-OSyncNpmApply { param($WorkDir, $Config, $VerdaccioTaskName) return [pscustomobject]@{ status = 'ok' } }
     }
 
-    It 'runs the bootstrap when runtime commands are not runnable, then proceeds' {
+    It 'runs the bootstrap when runtime commands are not runnable, then proceeds' -Tag Fast {
         $repo = Join-Path $TestDrive 'b1'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb1'
@@ -627,7 +642,7 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         $result.categories['winget'].status | Should -Be 'ok'
     }
 
-    It 'skips the round when the self-heal bootstrap fails' {
+    It 'skips the round when the self-heal bootstrap fails' -Tag Fast {
         $repo = Join-Path $TestDrive 'b2'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb2'
@@ -642,7 +657,7 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         $result.bootstrapped | Should -Be $false
     }
 
-    It 'does not re-run bootstrap for content drift or a missing state marker when runtime commands are runnable' {
+    It 'does not re-run bootstrap for content drift or a missing state marker when runtime commands are runnable' -Tag Fast {
         $repo = Join-Path $TestDrive 'b3'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb3'
@@ -659,7 +674,7 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         $result.outcome | Should -Be 'ok'
     }
 
-    It 'does not bypass full integrity for an already-applied generation when runtime is not runnable' {
+    It 'leaves the already-applied fast path and skips when runtime self-heal fails on an already-applied generation' -Tag Fast {
         $repo = Join-Path $TestDrive 'b3-noop-drift'
         $null = & $script:NewRepo $repo
         $index = [System.IO.File]::ReadAllText((Join-Path $repo 'index.json')) | ConvertFrom-Json
@@ -672,16 +687,34 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         }
         [System.IO.File]::WriteAllText((Join-Path $repo 'runtime\runtime-winget.txt'), "drifted`r`n")
         Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
-        Mock Test-OSyncRepoIntegrity { throw 'full integrity required for runtime repair' }
+        $realIntegrity = (Get-Command Test-OSyncRepoIntegrity).ScriptBlock
+        Mock Test-OSyncRepoIntegrity {
+            param($RepoRoot, $Config, [switch]$ManifestOnly)
+            return (& $realIntegrity -RepoRoot $RepoRoot -Config $Config -ManifestOnly:$ManifestOnly)
+        }
+        Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $false; Error = 'simulated repair failure' } }
 
         $result = Invoke-OSyncApply -Config $cfg -Category @('winget')
 
-        $result.skipReason | Should -BeLike '*full integrity required for runtime repair*'
-        $result.bootstrapRan | Should -Be $false
-        Should -Invoke Test-OSyncRepoIntegrity -Times 1 -Exactly
+        $result.outcome | Should -Be 'skipped'
+        $result.bootstrapRan | Should -Be $true
+        $result.bootstrapped | Should -Be $false
+        $result.skipReason | Should -BeLike 'bootstrap self-heal failed:*'
+        $result.generation | Should -BeNullOrEmpty
+        $result.verified | Should -Be $false
+        $result.categories.Count | Should -Be 0
+        foreach ($cat in @('winget', 'pip', 'npm', 'dotfiles')) {
+            $state = Get-OSyncState -Category $cat -Config $cfg
+            $state.lastApplied[$cat] | Should -Be $ts
+        }
+        Should -Invoke Invoke-OSyncBootstrap -Times 1 -Exactly
+        Should -Invoke Invoke-OSyncWingetApply -Times 0 -Exactly
+        Should -Invoke Invoke-OSyncPipApply -Times 0 -Exactly
+        Should -Invoke Invoke-OSyncNpmApply -Times 0 -Exactly
+        Should -Invoke Test-OSyncRepoIntegrity -Times 1 -Exactly -ParameterFilter { [bool]$ManifestOnly }
     }
 
-    It 'WhatIf never triggers the bootstrap (zero changes)' {
+    It 'WhatIf never triggers the bootstrap (zero changes)' -Tag Fast {
         $repo = Join-Path $TestDrive 'b4'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sb4'
@@ -695,52 +728,66 @@ Describe 'ApplyOrchestrator: bootstrap self-heal (packages only)' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'work')) | Should -Be $false
     }
 
-    Context 'runtime command health' {
-        It 'still bootstraps non-runnable runtime commands with -SkipRuntime' {
-            $repo = Join-Path $TestDrive 'b6'
-            $null = & $script:NewRepo $repo
-            $stateDir = Join-Path $TestDrive 'sb6'
-            $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
-            Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
-            Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $true; Error = $null } }
+    It 'still bootstraps non-runnable runtime commands with -SkipRuntime' -Tag Fast {
+        $repo = Join-Path $TestDrive 'b6'
+        $null = & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 'sb6'
+        $cfg = & $script:NewConfig $stateDir @{ repoRoot = $repo }
+        Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $false; Missing = @('python.exe') } }
+        Mock Invoke-OSyncBootstrap { param($Config) return [pscustomobject]@{ Success = $true; Error = $null } }
 
-            $result = Invoke-OSyncApply -Config $cfg -Category @('winget') -SkipRuntime
+        $result = Invoke-OSyncApply -Config $cfg -Category @('winget') -SkipRuntime
 
-            $result.bootstrapRan | Should -Be $true
-            $result.bootstrapped | Should -Be $true
-            $result.outcome | Should -Be 'ok'
-            $result.categories['winget'].status | Should -Be 'ok'
+        $result.bootstrapRan | Should -Be $true
+        $result.bootstrapped | Should -Be $true
+        $result.outcome | Should -Be 'ok'
+        $result.categories['winget'].status | Should -Be 'ok'
+    }
+}
+
+Describe 'ApplyOrchestrator: runtime command health and probe' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\ManifestParse.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\DotfilesExport.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\State.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\ApplyOrchestrator.ps1')
+    }
+
+    It 'accepts any command output when the runtime probe exits zero' -Tag Medium {
+        $command = Join-Path $TestDrive 'runtime-ok.cmd'
+        [System.IO.File]::WriteAllText($command, "@echo off`r`necho unrelated-output`r`nexit /b 0`r`n", [System.Text.Encoding]::ASCII)
+
+        (Test-OSyncRuntimeCommand -Path $command) | Should -BeTrue
+    }
+
+    It 'rejects a runtime probe with a non-zero exit code' -Tag Medium {
+        $command = Join-Path $TestDrive 'runtime-fail.cmd'
+        [System.IO.File]::WriteAllText($command, "@echo off`r`necho Python 3.12.10`r`nexit /b 1`r`n", [System.Text.Encoding]::ASCII)
+
+        (Test-OSyncRuntimeCommand -Path $command) | Should -BeFalse
+    }
+
+    It 'health does not read state or compare payload versions and hashes' -Tag Fast {
+        $repo = Join-Path $TestDrive 'health-repo'
+        New-Item -ItemType Directory -Path (Join-Path $repo 'runtime') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $repo 'runtime\runtime-winget.txt'), "Python.Python.3.12@3.12.10`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $cfg = [pscustomobject]@{
+            stateDir   = (Join-Path $TestDrive 'health-state')
+            repoRoot   = $repo
+            categories = [pscustomobject]@{ pip = $true; npm = $false }
         }
+        Mock Get-OSyncState { throw 'runtime health must not read state' }
+        Mock Get-OSyncFileSha256 { throw 'runtime health must not hash payloads' }
+        Mock Resolve-OSyncRuntimeExecutable { return 'C:\fake\python.exe' }
+        Mock Test-OSyncRuntimeCommand { $true }
 
-        It 'accepts any command output when the runtime probe exits zero' {
-            $command = Join-Path $TestDrive 'runtime-ok.cmd'
-            [System.IO.File]::WriteAllText($command, "@echo off`r`necho unrelated-output`r`nexit /b 0`r`n", [System.Text.Encoding]::ASCII)
+        $health = Test-OSyncRuntimeHealth -Config $cfg -RepoRoot $repo
 
-            (Test-OSyncRuntimeCommand -Path $command) | Should -BeTrue
-        }
-
-        It 'rejects a runtime probe with a non-zero exit code' {
-            $command = Join-Path $TestDrive 'runtime-fail.cmd'
-            [System.IO.File]::WriteAllText($command, "@echo off`r`necho Python 3.12.10`r`nexit /b 1`r`n", [System.Text.Encoding]::ASCII)
-
-            (Test-OSyncRuntimeCommand -Path $command) | Should -BeFalse
-        }
-
-        It 'health does not read state or compare payload versions and hashes' {
-            $repo = Join-Path $TestDrive 'health-repo'
-            $null = & $script:NewRepo $repo
-            $cfg = & $script:NewConfig (Join-Path $TestDrive 'health-state') @{ repoRoot = $repo }
-            $cfg.categories.npm = $false
-            Mock Get-OSyncState { throw 'runtime health must not read state' }
-            Mock Get-OSyncFileSha256 { throw 'runtime health must not hash payloads' }
-            Mock Resolve-OSyncRuntimeExecutable { return 'C:\fake\python.exe' }
-            Mock Test-OSyncRuntimeCommand { $true }
-
-            $health = Test-OSyncRuntimeHealth -Config $cfg -RepoRoot $repo
-
-            $health.Ok | Should -BeTrue
-            $health.Missing.Count | Should -Be 0
-        }
+        $health.Ok | Should -BeTrue
+        $health.Missing.Count | Should -Be 0
     }
 }
 
@@ -796,15 +843,21 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
             $idx = [System.IO.File]::ReadAllText((Join-Path $Root 'index.json')) | ConvertFrom-Json
             return $idx.exportedAtUtc
         }
+        $script:LastBumpedIndexDt = $null
         $script:BumpIndexTs = {
             param([string]$Root, [int]$Seconds = 10)
             $p = Join-Path $Root 'index.json'
             $text = [System.IO.File]::ReadAllText($p)
             $idx = $text | ConvertFrom-Json
-            $old = $idx.exportedAtUtc
+            $old = [string]$idx.exportedAtUtc
             $dt = [DateTime]::ParseExact($old, 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture,
                 ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
-            $new = $dt.AddSeconds($Seconds).ToString('yyyyMMddTHHmmssZ')
+            if ($null -ne $script:LastBumpedIndexDt -and $dt -le $script:LastBumpedIndexDt) {
+                $dt = $script:LastBumpedIndexDt
+            }
+            $next = $dt.AddSeconds($Seconds)
+            $script:LastBumpedIndexDt = $next
+            $new = $next.ToString('yyyyMMddTHHmmssZ')
             [System.IO.File]::WriteAllText($p, $text.Replace($old, $new), (New-Object System.Text.UTF8Encoding($false)))
             return $new
         }
@@ -812,10 +865,16 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
 
     BeforeEach {
         $script:DotfilesWorkDir = $null
+        Mock Invoke-OSyncRobocopy {
+            param($Source, $Destination, $ExtraArgs)
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force -ErrorAction Stop
+            return 1
+        }
         Mock Invoke-OSyncDotfilesApply { param($WorkDir, $Config) $script:DotfilesWorkDir = $WorkDir; return [pscustomobject]@{ status = 'ok'; category = 'dotfiles' } }
     }
 
-    It 'consumes the newest verified generation and applies dotfiles' {
+    It 'consumes the newest verified generation and applies dotfiles' -Tag Fast {
         $repo = Join-Path $TestDrive 'd1'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd1'
@@ -835,7 +894,7 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
         $state.lastApplied.dotfiles | Should -Be $ts
     }
 
-    It 'never creates a work copy in dotfiles mode' {
+    It 'never creates a work copy in dotfiles mode' -Tag Fast {
         $repo = Join-Path $TestDrive 'd2'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd2'
@@ -852,7 +911,7 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
         $genCountAfter | Should -Be $genCountBefore
     }
 
-    It 'skips when unbootstrapped' {
+    It 'skips when unbootstrapped' -Tag Fast {
         $repo = Join-Path $TestDrive 'd3'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd3'
@@ -865,7 +924,7 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
         $script:DotfilesWorkDir | Should -BeNullOrEmpty
     }
 
-    It 'skips when dotfiles is already applied (not newer)' {
+    It 'skips when dotfiles is already applied (not newer)' -Tag Fast {
         $repo = Join-Path $TestDrive 'd4'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd4'
@@ -880,7 +939,7 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
         $script:DotfilesWorkDir | Should -BeNullOrEmpty
     }
 
-    It 'skips when no verified generation exists yet' {
+    It 'skips when no verified generation exists yet' -Tag Fast {
         $repo = Join-Path $TestDrive 'd5'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd5'
@@ -894,7 +953,7 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
         $script:DotfilesWorkDir | Should -BeNullOrEmpty
     }
 
-    It 'skips when the newest verified generation predates the current index' {
+    It 'skips when the newest verified generation predates the current index' -Tag Fast {
         $repo = Join-Path $TestDrive 'd6'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd6'
@@ -913,7 +972,7 @@ Describe 'ApplyOrchestrator: dotfiles (user) round' {
         $script:DotfilesWorkDir | Should -BeNullOrEmpty
     }
 
-    It 'WhatIf reports would-apply with ZERO changes' {
+    It 'WhatIf reports would-apply with ZERO changes' -Tag Fast {
         $repo = Join-Path $TestDrive 'd7'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'sd7'
@@ -938,7 +997,7 @@ Describe 'ApplyOrchestrator: work copy cleanup (newest 2 per tree)' {
         . (Join-Path $PSScriptRoot '..\src\lib\ApplyOrchestrator.ps1')
     }
 
-    It 'keeps the newest 2 generations in work\ and work\bootstrap\ separately' {
+    It 'keeps the newest 2 generations in work\ and work\bootstrap\ separately' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'c1'
         $work = Join-Path $stateDir 'work'
         foreach ($tree in @('', 'bootstrap')) {
@@ -972,12 +1031,12 @@ Describe 'ApplyOrchestrator: tool-copy self-refresh' {
         . (Join-Path $PSScriptRoot '..\src\lib\ApplyOrchestrator.ps1')
     }
 
-    It 're-verifies owner/ACL before refresh (abnormal landing -> false)' {
+    It 're-verifies owner/ACL before refresh (abnormal landing -> false)' -Tag Fast {
         $missing = Join-Path $TestDrive 'does-not-exist-landing'
         Test-OSyncLandingReadyForRefresh -LandingRoot $missing | Should -Be $false
     }
 
-    It 'refreshes via .new -> carry config -> delete .old -> current -> .old -> .new -> current' {
+    It 'refreshes via .new -> carry config -> delete .old -> current -> .old -> .new -> current' -Tag Medium {
         $landing = Join-Path $TestDrive 'landing'
         New-Item -ItemType Directory -Path (Join-Path $landing 'config') -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $landing 'config\local.txt'), 'local config - must survive the rotation')
@@ -1011,7 +1070,7 @@ Describe 'ApplyOrchestrator: tool-copy self-refresh' {
         (Test-Path -LiteralPath (Join-Path ($landing + '.old') 'old-src.ps1') -PathType Leaf) | Should -Be $true
     }
 
-    It 'config survives TWO consecutive refreshes with its original content' {
+    It 'config survives TWO consecutive refreshes with its original content' -Tag Medium {
         $landing = Join-Path $TestDrive 'landing2'
         New-Item -ItemType Directory -Path (Join-Path $landing 'config') -Force | Out-Null
         $configContent = '{"role":"B","local":true}'
@@ -1036,7 +1095,7 @@ Describe 'ApplyOrchestrator: tool-copy self-refresh' {
         (Get-Content -LiteralPath (Join-Path $landing 'config\packagesync.json') -Raw) | Should -Be $configContent
     }
 
-    It 'reports failure instead of throwing when the landing is missing' {
+    It 'reports failure instead of throwing when the landing is missing' -Tag Medium {
         $landing = Join-Path $TestDrive 'missing-landing'
         $tool = Join-Path $TestDrive 'tool2'
         New-Item -ItemType Directory -Path $tool -Force | Out-Null
@@ -1044,7 +1103,7 @@ Describe 'ApplyOrchestrator: tool-copy self-refresh' {
 
         $r = Invoke-OSyncApplySelfRefresh -ToolDir $tool -LandingRoot $landing
 
-        $r.Refreshed | Should -Be $true   # a missing current is fine - .new simply becomes current
+        $r.Refreshed | Should -Be $true -Because $r.Message   # a missing current is fine - .new simply becomes current
         (Test-Path -LiteralPath $landing -PathType Container) | Should -Be $true
     }
 }
@@ -1120,15 +1179,37 @@ Describe 'Invoke-OfflineApply entry: apply.lock behavior' {
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             $psi.CreateNoWindow = $true
-            $proc = [System.Diagnostics.Process]::Start($psi)
-            $out = $proc.StandardOutput.ReadToEnd()
-            $err = $proc.StandardError.ReadToEnd()
-            $proc.WaitForExit()
-            return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $out; Error = $err }
+            $proc = $null
+            try {
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $exited = $proc.WaitForExit(20000)
+                if (-not $exited) {
+                    throw "Invoke-OfflineApply child process did not exit within 20000 ms."
+                }
+                $tasks = [System.Threading.Tasks.Task[]]@($outTask, $errTask)
+                if (-not [System.Threading.Tasks.Task]::WaitAll($tasks, 5000)) {
+                    throw 'Invoke-OfflineApply child stdout/stderr streams did not complete after exit.'
+                }
+                return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $outTask.Result; Error = $errTask.Result }
+            }
+            finally {
+                if ($null -ne $proc) {
+                    try {
+                        if (-not $proc.HasExited) {
+                            $proc.Kill()
+                            $null = $proc.WaitForExit(5000)
+                        }
+                    }
+                    catch { }
+                    $proc.Dispose()
+                }
+            }
         }
     }
 
-    It 'acquires + releases the lock; a no-pending round skips cleanly (exit 0, no work copy)' {
+    It 'acquires + releases the lock; a no-pending round skips cleanly (exit 0, no work copy)' -Tag Medium {
         $repo = Join-Path $TestDrive 'e1'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'se1'
@@ -1150,7 +1231,7 @@ Describe 'Invoke-OfflineApply entry: apply.lock behavior' {
         (Get-OSyncFileSha256 -Path $stateFile) | Should -Be $before
     }
 
-    It 'skips the round while another process holds a fresh lock' {
+    It 'skips the round while another process holds a fresh lock' -Tag Medium {
         $repo = Join-Path $TestDrive 'e2'
         $ts = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'se2'
@@ -1173,7 +1254,7 @@ Describe 'Invoke-OfflineApply entry: apply.lock behavior' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'work')) | Should -Be $false
     }
 
-    It 'fails with a role gate when the config role is not B' {
+    It 'fails with a role gate when the config role is not B' -Tag Medium {
         $repo = Join-Path $TestDrive 'e3'
         $null = & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'se3'
@@ -1190,6 +1271,250 @@ Describe 'Invoke-OfflineApply entry: apply.lock behavior' {
     }
 }
 
+
+Describe 'ApplyOrchestrator: delta plan and work copy helpers' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\RepoContract.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\ManifestParse.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\DotfilesExport.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\State.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\ApplyOrchestrator.ps1')
+
+        $script:NewDeltaConfig = {
+            param([string]$RepoRoot, [string]$StateDir)
+            return [pscustomobject]@{
+                role = 'B'; repoRoot = $RepoRoot; stateDir = $StateDir
+                httpPort = 8788; verdaccioPort = 4873
+                categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $true; dotfiles = $true }
+                winget = [pscustomobject]@{ scope = 'machine'; architecture = 'x64' }
+                pip = [pscustomobject]@{ upgradeOnApply = $true }
+            }
+        }
+        $script:WriteDeltaRepo = {
+            param([string]$Root)
+            foreach ($dir in @('runtime', 'winget\Demo.App\Dependencies', 'winget\OpenJS.NodeJS.LTS', 'pip', 'npm', 'dotfiles')) {
+                New-Item -ItemType Directory -Path (Join-Path $Root $dir) -Force | Out-Null
+            }
+            [System.IO.File]::WriteAllText((Join-Path $Root 'runtime\runtime-winget.txt'), 'Python.Python.3.12@3.12.10')
+            [System.IO.File]::WriteAllText((Join-Path $Root 'winget\packages.txt'), 'Demo.App@1.0.0')
+            [System.IO.File]::WriteAllText((Join-Path $Root 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.0')
+            [System.IO.File]::WriteAllBytes((Join-Path $Root 'winget\Demo.App\app.exe'), [byte[]]@(1, 2, 3, 4, 5))
+            [System.IO.File]::WriteAllBytes((Join-Path $Root 'winget\Demo.App\Dependencies\dep.exe'), [byte[]]@(6, 7, 8))
+            [System.IO.File]::WriteAllBytes((Join-Path $Root 'winget\OpenJS.NodeJS.LTS\node.exe'), [byte[]]@(10, 11, 12))
+            [System.IO.File]::WriteAllText((Join-Path $Root 'pip\requirements.txt'), 'six==1.17.0')
+            [System.IO.File]::WriteAllText((Join-Path $Root 'npm\packages.txt'), 'is-odd@3.0.1')
+            [System.IO.File]::WriteAllText((Join-Path $Root 'dotfiles\chezmoi.toml'), '[data]')
+            foreach ($cat in @('runtime', 'winget', 'pip', 'npm', 'dotfiles')) {
+                $null = New-OSyncFilesManifest -Dir (Join-Path $Root $cat)
+            }
+            $null = Publish-OSyncIndex -StagingDir $Root
+            return ([System.IO.File]::ReadAllText((Join-Path $Root 'index.json')) | ConvertFrom-Json).exportedAtUtc
+        }
+        $script:BumpIndexTs = {
+            param([string]$Root, [int]$Seconds = 10)
+            $p = Join-Path $Root 'index.json'
+            $text = [System.IO.File]::ReadAllText($p)
+            $idx = $text | ConvertFrom-Json
+            $old = [string]$idx.exportedAtUtc
+            $dt = [DateTime]::ParseExact($old, 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture,
+                ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+            if ($null -ne $script:LastBumpedIndexDt -and $dt -le $script:LastBumpedIndexDt) {
+                $dt = $script:LastBumpedIndexDt
+            }
+            $next = $dt.AddSeconds($Seconds)
+            $script:LastBumpedIndexDt = $next
+            $new = $next.ToString('yyyyMMddTHHmmssZ')
+            [System.IO.File]::WriteAllText($p, $text.Replace($old, $new), (New-Object System.Text.UTF8Encoding($false)))
+            return $new
+        }
+        $script:PublishDeltaChange = {
+            param([string]$Root, [string]$Category = 'winget')
+            $null = New-OSyncFilesManifest -Dir (Join-Path $Root $Category)
+            $null = Publish-OSyncIndex -StagingDir $Root
+            return (& $script:BumpIndexTs $Root 10)
+        }
+        $script:SeedDeltaBaseline = {
+            param($Config, [string]$RepoRoot, [string]$BaseTs, [string[]]$Categories = @('winget'), [bool]$Verified = $true)
+            $baseDir = Join-Path (Join-Path ([string]$Config.stateDir) 'work') $BaseTs
+            foreach ($cat in $Categories) {
+                $destCat = Join-Path $baseDir $cat
+                New-Item -ItemType Directory -Path $destCat -Force | Out-Null
+                Copy-Item -Path (Join-Path (Join-Path $RepoRoot $cat) '*') -Destination $destCat -Recurse -Force -ErrorAction Stop
+                $null = Set-OSyncLastApplied -Category $cat -ExportedAtUtc $BaseTs -Config $Config
+            }
+            if ($Verified) {
+                [System.IO.File]::WriteAllText((Join-Path $baseDir '.verified'), 'VERIFIED baseline fixture')
+            }
+            return $baseDir
+        }
+        $script:GetDeltaPlan = {
+            param([string]$Category = 'winget')
+            $integrity = Test-OSyncRepoIntegrity -RepoRoot $script:deltaRepo -Config $script:deltaCfg -ManifestOnly
+            return (Get-OSyncApplyCategoryPlan -Category $Category -Config $script:deltaCfg -Integrity $integrity -ExportedAtUtc ([string]$integrity.ExportedAtUtc) -RepoRoot $script:deltaRepo)
+        }
+    }
+
+    BeforeEach {
+        $script:LastBumpedIndexDt = $null
+        $script:deltaRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script:deltaRepo = Join-Path $script:deltaRoot 'repo'
+        $script:deltaState = Join-Path $script:deltaRoot 'state'
+        $script:deltaTs1 = & $script:WriteDeltaRepo $script:deltaRepo
+        $script:deltaCfg = & $script:NewDeltaConfig $script:deltaRepo $script:deltaState
+    }
+
+    It 'plans delta and materializes one changed installer while hard-linking unchanged files' -Tag Fast {
+        $baseDir = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1
+        [System.IO.File]::WriteAllBytes((Join-Path $script:deltaRepo 'winget\Demo.App\app.exe'), [byte[]]@(9, 9, 9, 9, 9, 9))
+        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
+
+        $plan = & $script:GetDeltaPlan 'winget'
+        $plan.mode | Should -Be 'delta'
+        $plan.baseExportedAtUtc | Should -Be $script:deltaTs1
+        $plan.fallbackReason | Should -BeNullOrEmpty
+
+        $genRoot = Join-Path $script:deltaRoot 'gen-delta'
+        $dest = Join-Path $genRoot 'winget'
+        $stats = New-OSyncWingetDeltaWorkCopy -RepoRoot $script:deltaRepo -BaseDir $plan.baseDir -Destination $dest -CurrentManifest $plan.currentManifest -BaselineManifest $plan.baselineManifest
+
+        $stats.copiedFiles | Should -Be 2
+        $stats.copiedBytes | Should -Be (6 + (Get-Item -LiteralPath (Join-Path $script:deltaRepo 'winget\files.json')).Length)
+        $stats.hardLinkedFiles | Should -Be 4
+        $stats.reusedFiles | Should -Be 4
+        [System.IO.File]::ReadAllBytes((Join-Path $dest 'Demo.App\app.exe')) | Should -Be @([byte]9, 9, 9, 9, 9, 9)
+        Test-OSyncApplyWorkCopy -Bw $genRoot | Should -BeTrue
+        (Get-OSyncState -Category winget -Config $script:deltaCfg).lastApplied.winget | Should -Be $script:deltaTs1
+        Test-Path -LiteralPath (Join-Path $baseDir 'winget\Demo.App\app.exe') | Should -BeTrue
+    }
+
+    It 'falls back to verified baseline copy when hard-link creation fails' -Tag Fast {
+        $null = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1
+        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
+        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
+        $plan = & $script:GetDeltaPlan 'winget'
+        $plan.mode | Should -Be 'delta'
+        $plan.fallbackReason | Should -BeNullOrEmpty
+
+        Mock New-Item { throw 'hard link disabled' } -ParameterFilter { $ItemType -eq 'HardLink' }
+
+        $dest = Join-Path $script:deltaRoot 'gen-hardlink-fallback\winget'
+        $stats = New-OSyncWingetDeltaWorkCopy -RepoRoot $script:deltaRepo -BaseDir $plan.baseDir -Destination $dest -CurrentManifest $plan.currentManifest -BaselineManifest $plan.baselineManifest
+
+        $stats.hardLinkedFiles | Should -Be 0
+        $stats.baselineCopiedFiles | Should -Be 4
+        $stats.reusedFiles | Should -Be 4
+        $expectedBaselineBytes = [int64]0
+        foreach ($key in $plan.baselineManifest.Keys) {
+            if ($key -notlike '*app.yaml') { $expectedBaselineBytes += [int64]$plan.baselineManifest[$key]['bytes'] }
+        }
+        $stats.baselineCopiedBytes | Should -Be $expectedBaselineBytes
+        (Get-Content -LiteralPath (Join-Path $dest 'Demo.App\app.yaml') -Raw) | Should -Be 'PackageVersion: 1.0.1'
+    }
+
+    It 'falls back to repository copy when an unchanged baseline file is missing on disk' -Tag Fast {
+        $baseDir = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1
+        Remove-Item -LiteralPath (Join-Path $baseDir 'winget\Demo.App\app.exe') -Force
+        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
+        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
+
+        $plan = & $script:GetDeltaPlan 'winget'
+        $plan.mode | Should -Be 'delta'
+        $dest = Join-Path $script:deltaRoot 'gen-missing-baseline-file\winget'
+        $stats = New-OSyncWingetDeltaWorkCopy -RepoRoot $script:deltaRepo -BaseDir $plan.baseDir -Destination $dest -CurrentManifest $plan.currentManifest -BaselineManifest $plan.baselineManifest
+
+        $stats.repoCopiedFiles | Should -Be 3
+        $stats.reusedFiles | Should -Be 3
+        [System.IO.File]::ReadAllBytes((Join-Path $dest 'Demo.App\app.exe')) | Should -Be @([byte]1, 2, 3, 4, 5)
+    }
+
+    It 'plans full with a missing fallback reason when the lastApplied baseline directory was removed' -Tag Fast {
+        $baseDir = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1
+        Remove-Item -LiteralPath $baseDir -Recurse -Force
+        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
+        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
+
+        $plan = & $script:GetDeltaPlan 'winget'
+
+        $plan.mode | Should -Be 'full'
+        $plan.fallbackReason | Should -Match 'missing'
+        $plan.baseExportedAtUtc | Should -Be $script:deltaTs1
+    }
+
+    It 'plans full with an unverified fallback reason when the lastApplied baseline has no .verified marker' -Tag Fast {
+        $null = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1 -Verified $false
+        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
+        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
+
+        $plan = & $script:GetDeltaPlan 'winget'
+
+        $plan.mode | Should -Be 'full'
+        $plan.fallbackReason | Should -BeLike '*not verified*'
+    }
+
+    It 'keeps npm mode full while winget uses delta when both categories are pending' -Tag Fast {
+        $null = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1 -Categories @('winget', 'npm')
+        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
+        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'npm\packages.txt'), 'is-odd@3.0.2')
+        $null = New-OSyncFilesManifest -Dir (Join-Path $script:deltaRepo 'winget')
+        $null = New-OSyncFilesManifest -Dir (Join-Path $script:deltaRepo 'npm')
+        $null = Publish-OSyncIndex -StagingDir $script:deltaRepo
+        $ts2 = & $script:BumpIndexTs $script:deltaRepo 10
+
+        $wingetPlan = & $script:GetDeltaPlan 'winget'
+        $npmPlan = & $script:GetDeltaPlan 'npm'
+
+        $wingetPlan.mode | Should -Be 'delta'
+        $wingetPlan.baseExportedAtUtc | Should -Be $script:deltaTs1
+        $npmPlan.mode | Should -Be 'full'
+        $npmPlan.baseExportedAtUtc | Should -Be $script:deltaTs1
+        $wingetPlan.baseDir | Should -Not -Be $null
+    }
+
+    It 'omits deleted dependencies and counts deleted bytes in the delta work copy' -Tag Fast {
+        $null = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1
+        Remove-Item -LiteralPath (Join-Path $script:deltaRepo 'winget\Demo.App\Dependencies\dep.exe') -Force
+        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
+
+        $plan = & $script:GetDeltaPlan 'winget'
+        $plan.mode | Should -Be 'delta'
+        $genRoot = Join-Path $script:deltaRoot 'gen-deleted-dep'
+        $dest = Join-Path $genRoot 'winget'
+        $stats = New-OSyncWingetDeltaWorkCopy -RepoRoot $script:deltaRepo -BaseDir $plan.baseDir -Destination $dest -CurrentManifest $plan.currentManifest -BaselineManifest $plan.baselineManifest
+
+        $stats.deletedFiles | Should -Be 1
+        $stats.deletedBytes | Should -Be 3
+        Test-Path -LiteralPath (Join-Path $dest 'Demo.App\Dependencies\dep.exe') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $dest 'Demo.App\app.exe') | Should -BeTrue
+        Test-OSyncApplyWorkCopy -Bw $genRoot | Should -BeTrue
+    }
+
+    It 'protects verified lastApplied baselines during routine cleanup' -Tag Fast {
+        $null = & $script:SeedDeltaBaseline $script:deltaCfg $script:deltaRepo $script:deltaTs1
+        $work = Join-Path $script:deltaState 'work'
+        foreach ($ts in @('20200101T000000Z', '20990101T000000Z', '20990102T000000Z')) {
+            New-Item -ItemType Directory -Path (Join-Path $work $ts) -Force | Out-Null
+        }
+
+        $removed = Invoke-OSyncApplyWorkCleanup -StateDir $script:deltaState -Keep 2
+
+        $removed | Should -Be 1
+        Test-Path -LiteralPath (Join-Path $work $script:deltaTs1) | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $work '20200101T000000Z') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $work '20990102T000000Z') | Should -BeTrue
+    }
+
+    It 're-verification catches a corrupted copied file (real verify)' -Tag Fast {
+        $gen = Join-Path $script:deltaState "work\$($script:deltaTs1)"
+        foreach ($cat in @('runtime', 'winget')) {
+            Copy-Item -LiteralPath (Join-Path $script:deltaRepo $cat) -Destination (Join-Path $gen $cat) -Recurse -Force
+        }
+        [System.IO.File]::WriteAllText((Join-Path $gen 'winget\packages.txt'), "tampered`r`n")
+
+        { Test-OSyncApplyWorkCopy -Bw $gen } | Should -Throw -ExpectedMessage '*winget*'
+    }
+}
 
 Describe 'ApplyOrchestrator: content-aware delta work copies' {
     BeforeAll {
@@ -1225,18 +1550,40 @@ Describe 'ApplyOrchestrator: content-aware delta work copies' {
             $null = Publish-OSyncIndex -StagingDir $Root
             return ([System.IO.File]::ReadAllText((Join-Path $Root 'index.json')) | ConvertFrom-Json).exportedAtUtc
         }
+        $script:BumpIndexTs = {
+            param([string]$Root, [int]$Seconds = 10)
+            $p = Join-Path $Root 'index.json'
+            $text = [System.IO.File]::ReadAllText($p)
+            $idx = $text | ConvertFrom-Json
+            $old = [string]$idx.exportedAtUtc
+            $dt = [DateTime]::ParseExact($old, 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture,
+                ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+            if ($null -ne $script:LastBumpedIndexDt -and $dt -le $script:LastBumpedIndexDt) {
+                $dt = $script:LastBumpedIndexDt
+            }
+            $next = $dt.AddSeconds($Seconds)
+            $script:LastBumpedIndexDt = $next
+            $new = $next.ToString('yyyyMMddTHHmmssZ')
+            [System.IO.File]::WriteAllText($p, $text.Replace($old, $new), (New-Object System.Text.UTF8Encoding($false)))
+            return $new
+        }
         $script:PublishDeltaChange = {
             param([string]$Root, [string]$Category = 'winget')
-            Start-Sleep -Milliseconds 1100
             $null = New-OSyncFilesManifest -Dir (Join-Path $Root $Category)
             $null = Publish-OSyncIndex -StagingDir $Root
-            return ([System.IO.File]::ReadAllText((Join-Path $Root 'index.json')) | ConvertFrom-Json).exportedAtUtc
+            return (& $script:BumpIndexTs $Root 10)
         }
     }
 
     BeforeEach {
         Mock Test-OSyncLandingReadyForRefresh { $false } -ModuleName OfflineSync
         Mock Test-OSyncRuntimeHealth { [pscustomobject]@{ Ok = $true; Missing = @() } } -ModuleName OfflineSync
+        Mock Invoke-OSyncRobocopy {
+            param($Source, $Destination, $ExtraArgs)
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force -ErrorAction Stop
+            return 1
+        } -ModuleName OfflineSync
         $script:DeltaApplyCalls = @()
         Mock Invoke-OSyncWingetApply { $script:DeltaApplyCalls += 'winget'; return [pscustomobject]@{ status = 'ok' } } -ModuleName OfflineSync
         Mock Invoke-OSyncPipApply { $script:DeltaApplyCalls += 'pip'; return [pscustomobject]@{ status = 'ok' } } -ModuleName OfflineSync
@@ -1245,12 +1592,13 @@ Describe 'ApplyOrchestrator: content-aware delta work copies' {
         $script:deltaRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $script:deltaRepo = Join-Path $script:deltaRoot 'repo'
         $script:deltaState = Join-Path $script:deltaRoot 'state'
+        $script:LastBumpedIndexDt = $null
         $script:deltaTs1 = & $script:WriteDeltaRepo $script:deltaRepo
         $script:deltaCfg = & $script:NewDeltaConfig $script:deltaRepo $script:deltaState
         $null = Set-OSyncBootstrapComplete -Config $script:deltaCfg -Bw $script:deltaRepo
     }
 
-    It 'uses per-category baselines and copies only runtime plus pending winget' {
+    It 'uses per-category baselines and copies only runtime plus pending winget' -Tag Fast {
         $first = Invoke-OSyncApply -Config $script:deltaCfg
         $null = Invoke-OSyncApply -Config $script:deltaCfg -Category @('dotfiles')
         [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
@@ -1274,6 +1622,7 @@ Describe 'ApplyOrchestrator: content-aware delta work copies' {
         }
         $second.copyPlans.winget.stats.repoCopiedFiles | Should -Be 2
         $second.copyPlans.winget.stats.hardLinkedFiles | Should -Be 4
+        Test-Path -LiteralPath (Join-Path $second.generation '.verified') | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $second.generation 'copy-plan.json') | Should -BeTrue
         $script:DeltaApplyCalls | Should -Be @('winget')
         $state = Get-OSyncState -Category winget -Config $script:deltaCfg
@@ -1288,48 +1637,7 @@ Describe 'ApplyOrchestrator: content-aware delta work copies' {
         $script:DeltaApplyCalls | Should -Be @('winget')
     }
 
-    It 'copies one changed installer while hard-linking YAML and dependencies' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        [System.IO.File]::WriteAllBytes((Join-Path $script:deltaRepo 'winget\Demo.App\app.exe'), [byte[]]@(9, 9, 9, 9, 9, 9))
-        $null = & $script:PublishDeltaChange $script:deltaRepo
-
-        $result = Invoke-OSyncApply -Config $script:deltaCfg -Category @('winget')
-
-        $result.copyPlans.winget.stats.copiedFiles | Should -Be 2
-        $result.copyPlans.winget.stats.copiedBytes | Should -Be (6 + (Get-Item -LiteralPath (Join-Path $script:deltaRepo 'winget\files.json')).Length)
-        $result.copyPlans.winget.stats.hardLinkedFiles | Should -Be 4
-        [System.IO.File]::ReadAllBytes((Join-Path $result.generation 'winget\Demo.App\app.exe')) | Should -Be @([byte]9, 9, 9, 9, 9, 9)
-    }
-
-    It 'falls back to baseline copy when hard-link creation fails' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
-        $null = & $script:PublishDeltaChange $script:deltaRepo
-        Mock New-Item { throw 'hard link disabled' } -ParameterFilter { $ItemType -eq 'HardLink' } -ModuleName OfflineSync
-
-        $result = Invoke-OSyncApply -Config $script:deltaCfg -Category @('winget')
-
-        $result.outcome | Should -Be 'ok'
-        $result.copyPlans.winget.stats.hardLinkedFiles | Should -Be 0
-        $result.copyPlans.winget.stats.baselineCopiedFiles | Should -Be 4
-        $result.copyPlans.winget.stats.reusedFiles | Should -Be 4
-    }
-
-    It 'falls back to repo copy when an unchanged baseline file is unavailable' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        $base = Join-Path $script:deltaState "work\$($script:deltaTs1)\winget\Demo.App\app.exe"
-        Remove-Item -LiteralPath $base -Force
-        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
-        $null = & $script:PublishDeltaChange $script:deltaRepo
-
-        $result = Invoke-OSyncApply -Config $script:deltaCfg -Category @('winget')
-
-        $result.outcome | Should -Be 'ok'
-        $result.copyPlans.winget.stats.repoCopiedFiles | Should -Be 3
-        $result.copyPlans.winget.stats.reusedFiles | Should -Be 3
-    }
-
-    It 'deletes an invalid delta generation and leaves lastApplied unchanged' {
+    It 'deletes an invalid delta generation and leaves lastApplied unchanged' -Tag Fast {
         $null = Invoke-OSyncApply -Config $script:deltaCfg
         [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
         $ts2 = & $script:PublishDeltaChange $script:deltaRepo
@@ -1346,62 +1654,5 @@ Describe 'ApplyOrchestrator: content-aware delta work copies' {
         $result.outcome | Should -Be 'failed'
         Test-Path -LiteralPath (Join-Path $script:deltaState "work\$ts2") | Should -BeFalse
         (Get-OSyncState -Category winget -Config $script:deltaCfg).lastApplied.winget | Should -Be $script:deltaTs1
-    }
-
-    It 'falls back to full when the lastApplied baseline was removed' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        Remove-Item -LiteralPath (Join-Path $script:deltaState "work\$($script:deltaTs1)") -Recurse -Force
-        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
-        $null = & $script:PublishDeltaChange $script:deltaRepo
-
-        $result = Invoke-OSyncApply -Config $script:deltaCfg -Category @('winget')
-
-        $result.copyPlans.winget.mode | Should -Be 'full'
-        $result.copyPlans.winget.fallbackReason | Should -Match 'missing'
-        Test-Path -LiteralPath (Join-Path $result.generation 'winget\Demo.App\app.exe') | Should -BeTrue
-    }
-
-    It 'keeps npm full when npm and winget are pending together' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        $null = Invoke-OSyncApply -Config $script:deltaCfg -Category @('dotfiles')
-        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
-        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'npm\packages.txt'), 'is-odd@3.0.2')
-        $null = & $script:PublishDeltaChange $script:deltaRepo 'winget'
-        $null = & $script:PublishDeltaChange $script:deltaRepo 'npm'
-
-        $result = Invoke-OSyncApply -Config $script:deltaCfg
-
-        $result.pendingCategories | Should -Be @('winget', 'npm')
-        $result.copyPlans.winget.mode | Should -Be 'delta'
-        $result.copyPlans.npm.mode | Should -Be 'full'
-        Test-Path -LiteralPath (Join-Path $result.generation 'npm\packages.txt') | Should -BeTrue
-        Test-Path -LiteralPath (Join-Path $result.generation 'pip') | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $result.generation 'dotfiles') | Should -BeFalse
-    }
-
-    It 'omits deleted dependencies from the new logical work copy' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        Remove-Item -LiteralPath (Join-Path $script:deltaRepo 'winget\Demo.App\Dependencies\dep.exe') -Force
-        [System.IO.File]::WriteAllText((Join-Path $script:deltaRepo 'winget\Demo.App\app.yaml'), 'PackageVersion: 1.0.1')
-        $null = & $script:PublishDeltaChange $script:deltaRepo
-
-        $result = Invoke-OSyncApply -Config $script:deltaCfg -Category @('winget')
-
-        $result.copyPlans.winget.stats.deletedFiles | Should -Be 1
-        Test-Path -LiteralPath (Join-Path $result.generation 'winget\Demo.App\Dependencies\dep.exe') | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $result.generation 'winget\Demo.App\app.exe') | Should -BeTrue
-    }
-
-    It 'protects verified lastApplied baselines during routine cleanup' {
-        $null = Invoke-OSyncApply -Config $script:deltaCfg
-        $work = Join-Path $script:deltaState 'work'
-        foreach ($ts in @('20261102T000000Z', '20261103T000000Z', '20261104T000000Z')) {
-            New-Item -ItemType Directory -Path (Join-Path $work $ts) -Force | Out-Null
-        }
-
-        $null = Invoke-OSyncApplyWorkCleanup -StateDir $script:deltaState -Keep 2
-
-        Test-Path -LiteralPath (Join-Path $work $script:deltaTs1) | Should -BeTrue
-        Test-Path -LiteralPath (Join-Path $work '20261102T000000Z') | Should -BeFalse
     }
 }

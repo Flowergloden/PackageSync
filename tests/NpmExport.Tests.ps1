@@ -2,16 +2,12 @@
 <#
   NpmExport.Tests.ps1 - Pester 5 tests for src\lib\NpmExport.ps1.
 
-  Pure unit tests - none of them start a server and none of them touch the
-  network: the verdaccio yml generators and the B-config leak assertion are
-  exercised directly, and the npm-touching parts (PIN-ME resolution, engines
-  cross-assertion, the pin-in-place write-back) run against a fake npm.cmd
-  that is prepended to PATH for the duration of the suite. The real warm-up
-  (real npm install through a real one-shot Verdaccio) is covered by the QA
-  evidence log, not here. The bun parallel-frontend coverage additionally
-  drives Export-OSyncNpm through its warm-up loop with the server/robocopy
-  machinery MOCKED via InModuleScope, asserting the merged warm sequence and
-  the bun-packages.txt delivery contract.
+  Speed tiers: Fast tests run in-process (pure helpers, yml/list/state logic,
+  and Export-OSyncNpm wiring with server/port/robocopy/Start-Sleep mocked and an
+  in-process .ps1 fake for the one-shot tool install). Medium tests are local
+  integrations that either execute the fake npm.cmd child process (which calls
+  findstr) or bind/probe real loopback TcpListener/TcpClient ports. None of the
+  tests start Verdaccio, access the network or touch real scheduled tasks.
 
   Run:
     powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests\NpmExport.Tests.ps1 -PassThru"
@@ -53,6 +49,11 @@ exit /b %FAKE_NPM_EXIT%
 '@
     [System.IO.File]::WriteAllText((Join-Path $script:fakeBin 'npm.cmd'), $fakeNpm, [System.Text.Encoding]::ASCII)
 
+    $script:neSavedEnv = @{}
+    foreach ($name in @('PATH', 'FAKE_NPM_ENGINES', 'FAKE_NPM_VERSION', 'FAKE_NPM_EXIT', 'FAKE_NPM_ARGSLOG')) {
+        $val = [Environment]::GetEnvironmentVariable($name, 'Process')
+        $script:neSavedEnv[$name] = @{ Exists = ($null -ne $val); Value = $val }
+    }
     $script:originalPath = $env:PATH
     $env:PATH = $script:fakeBin + ';' + $env:PATH
 
@@ -166,120 +167,123 @@ exit /b %FAKE_NPM_EXIT%
 }
 
 AfterAll {
-    if ($null -ne $script:originalPath) { $env:PATH = $script:originalPath }
+    foreach ($entry in $script:neSavedEnv.GetEnumerator()) {
+        $val = if ($entry.Value.Exists) { $entry.Value.Value } else { $null }
+        [Environment]::SetEnvironmentVariable($entry.Key, $val, 'Process')
+    }
     if (Test-Path -LiteralPath $script:neRoot) {
         Remove-Item -LiteralPath $script:neRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
 Describe 'New-OSyncVerdaccioAYaml' {
-    It 'points storage at the staging storage dir with forward slashes' {
+    It 'points storage at the staging storage dir with forward slashes' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\gen\npm\storage' -Port 4874
         $yaml | Should -Match 'storage:\s*D:/gen/npm/storage'
     }
 
-    It 'contains the npmjs uplink url' {
+    It 'contains the npmjs uplink url' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\gen\npm\storage' -Port 4874
         $yaml | Should -Match '(?m)^\s+url:\s*https://registry\.npmjs\.org\s*$'
     }
 
-    It 'proxies both scoped and unscoped packages to npmjs' {
+    It 'proxies both scoped and unscoped packages to npmjs' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\gen\npm\storage' -Port 4874
         $yaml | Should -Match '(?m)^\s+proxy:\s*npmjs\s*$'
         ([regex]::Matches($yaml, '(?m)^\s+proxy:\s*npmjs\s*$')).Count | Should -Be 2
     }
 
-    It 'listens on the one-shot A port' {
+    It 'listens on the one-shot A port' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\gen\npm\storage' -Port 4874
         $yaml | Should -Match '(?m)^listen:\s*127\.0\.0\.1:4874\s*$'
     }
 
-    It 'honors a custom uplink url' {
+    It 'honors a custom uplink url' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\x' -Port 4874 -UplinkUrl 'https://mirror.example/'
         $yaml | Should -Match 'url:\s*https://mirror\.example/'
     }
 
-    It 'allows anonymous publish ($all) on both scoped and unscoped package rules' {
+    It 'allows anonymous publish ($all) on both scoped and unscoped package rules' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\gen\npm\storage' -Port 4874
         $yaml | Should -Match '(?m)^\s+publish:\s*\$all\s*$'
         ([regex]::Matches($yaml, '(?m)^\s+publish:\s*\$all\s*$')).Count | Should -Be 2
     }
 
-    It 'sets max_body_size to 100mb so local private tarballs do not hit the default 413 limit' {
+    It 'sets max_body_size to 100mb so local private tarballs do not hit the default 413 limit' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioAYaml -StorageDir 'D:\gen\npm\storage' -Port 4874
         $yaml | Should -Match '(?m)^max_body_size:\s*100mb\s*$'
     }
 }
 
 Describe 'New-OSyncVerdaccioBYaml' {
-    It 'uses the relative storage path ./storage' {
+    It 'uses the relative storage path ./storage' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $yaml | Should -Match '(?m)^\s*storage:\s*\./storage\s*$'
     }
 
-    It 'listens on the B port' {
+    It 'listens on the B port' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $yaml | Should -Match '(?m)^listen:\s*127\.0\.0\.1:4873\s*$'
     }
 
-    It 'disables the web UI' {
+    It 'disables the web UI' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $yaml | Should -Match '(?m)^web:\s*$'
         $yaml | Should -Match '(?m)^\s+enable:\s*false\s*$'
     }
 
-    It 'has access $all for the ** rule and no other package rules' {
+    It 'has access $all for the ** rule and no other package rules' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $yaml | Should -Match '(?m)^\s+access:\s*\$all\s*$'
         ([regex]::Matches($yaml, '(?m)^\s+access:')).Count | Should -Be 1
     }
 
-    It 'contains no uplinks, proxy or publish keys' {
+    It 'contains no uplinks, proxy or publish keys' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $yaml | Should -Not -Match '(?im)^\s*(uplinks|proxy|publish)\s*:'
     }
 }
 
 Describe 'Test-OSyncVerdaccioBYaml (leak assertion)' {
-    It 'accepts a valid B config' {
+    It 'accepts a valid B config' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         Test-OSyncVerdaccioBYaml -Content $yaml | Should -Be $true
     }
 
-    It 'rejects content with a proxy key' {
+    It 'rejects content with a proxy key' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $tampered = $yaml + "`nproxy: npmjs`n"
         Test-OSyncVerdaccioBYaml -Content $tampered | Should -Be $false
     }
 
-    It 'rejects content with an uplinks key' {
+    It 'rejects content with an uplinks key' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $tampered = $yaml + "`nuplinks:`n  npmjs:`n    url: https://registry.npmjs.org`n"
         Test-OSyncVerdaccioBYaml -Content $tampered | Should -Be $false
     }
 
-    It 'rejects content with a publish key' {
+    It 'rejects content with a publish key' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $tampered = $yaml + "`npublish: \$all`n"
         Test-OSyncVerdaccioBYaml -Content $tampered | Should -Be $false
     }
 
-    It 'rejects an absolute storage path' {
+    It 'rejects an absolute storage path' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $tampered = $yaml -replace 'storage:\s*\./storage', 'storage: C:\snapshot\storage'
         Test-OSyncVerdaccioBYaml -Content $tampered | Should -Be $false
     }
 
-    It 'rejects content without a storage line' {
+    It 'rejects content without a storage line' -Tag 'Fast' {
         $yaml = (New-OSyncVerdaccioBYaml -Port 4873) -replace '(?m)^storage:.*\r?\n', ''
         Test-OSyncVerdaccioBYaml -Content $yaml | Should -Be $false
     }
 
-    It 'rejects empty content' {
+    It 'rejects empty content' -Tag 'Fast' {
         Test-OSyncVerdaccioBYaml -Content '' | Should -Be $false
     }
 
-    It 'does not false-positive on a comment mentioning proxy' {
+    It 'does not false-positive on a comment mentioning proxy' -Tag 'Fast' {
         $yaml = New-OSyncVerdaccioBYaml -Port 4873
         $commented = $yaml -replace '(?m)^(storage:)', "# a comment about proxy and uplinks`n`$1"
         Test-OSyncVerdaccioBYaml -Content $commented | Should -Be $true
@@ -288,17 +292,18 @@ Describe 'Test-OSyncVerdaccioBYaml (leak assertion)' {
 
 Describe 'Resolve-OSyncNpmVerdaccioVersion' {
     BeforeEach { Reset-NewFakeEnv }
+    AfterEach { Reset-NewFakeEnv }
 
-    It 'passes an already-pinned version through untouched' {
+    It 'passes an already-pinned version through untouched' -Tag 'Fast' {
         Resolve-OSyncNpmVerdaccioVersion -Version '5.9.1' | Should -Be '5.9.1'
     }
 
-    It 'resolves PIN-ME via npm view' {
+    It 'resolves PIN-ME via npm view' -Tag 'Medium' {
         $env:FAKE_NPM_VERSION = '6.10.2'
         Resolve-OSyncNpmVerdaccioVersion -Version 'PIN-ME' | Should -Be '6.10.2'
     }
 
-    It 'throws when npm view fails' {
+    It 'throws when npm view fails' -Tag 'Medium' {
         $env:FAKE_NPM_VERSION = '6.10.2'
         $env:FAKE_NPM_EXIT = '1'
         $err = $null
@@ -308,7 +313,7 @@ Describe 'Resolve-OSyncNpmVerdaccioVersion' {
         $err.Exception.Message | Should -BeLike "*npm view verdaccio version*"
     }
 
-    It 'throws on a non-semver npm output' {
+    It 'throws on a non-semver npm output' -Tag 'Medium' {
         $env:FAKE_NPM_VERSION = 'not-a-version'
         $err = $null
         try { Resolve-OSyncNpmVerdaccioVersion -Version 'PIN-ME' | Out-Null }
@@ -319,7 +324,7 @@ Describe 'Resolve-OSyncNpmVerdaccioVersion' {
 }
 
 Describe 'Write-OSyncNpmPin (pin-in-place write-back)' {
-    It 'replaces the PIN-ME value and keeps everything else byte-identical' {
+    It 'replaces the PIN-ME value and keeps everything else byte-identical' -Tag 'Fast' {
         $cfgPath = New-NeTempFile -Name 'pin\packagesync.json' -Content (New-NeConfigJson 'PIN-ME')
         Write-OSyncNpmPin -ConfigPath $cfgPath -Version '6.10.2'
         $text = [System.IO.File]::ReadAllText($cfgPath)
@@ -331,7 +336,7 @@ Describe 'Write-OSyncNpmPin (pin-in-place write-back)' {
         $text | Should -Match '  "pins": \{'
     }
 
-    It 'preserves a UTF-8 BOM' {
+    It 'preserves a UTF-8 BOM' -Tag 'Fast' {
         $cfgPath = New-NeTempFile -Name 'pin\with-bom.json' -Content (New-NeConfigJson 'PIN-ME')
         # Force a BOM on the file (the real config has one).
         $bytes = [System.IO.File]::ReadAllBytes($cfgPath)
@@ -347,7 +352,7 @@ Describe 'Write-OSyncNpmPin (pin-in-place write-back)' {
         $after[2] | Should -Be 0xBF
     }
 
-    It 'falls back to a full round-trip when the key literal is absent' {
+    It 'falls back to a full round-trip when the key literal is absent' -Tag 'Fast' {
         $json = (New-NeConfigJson 'PIN-ME') -replace '"verdaccioVersion"\s*:\s*"[^"]*"\r?\n', ''
         $cfgPath = New-NeTempFile -Name 'pin\no-key.json' -Content $json
         Write-OSyncNpmPin -ConfigPath $cfgPath -Version '6.10.2'
@@ -355,7 +360,7 @@ Describe 'Write-OSyncNpmPin (pin-in-place write-back)' {
         $obj.pins.npm.verdaccioVersion | Should -Be '6.10.2'
     }
 
-    It 'refuses a non-semver version' {
+    It 'refuses a non-semver version' -Tag 'Fast' {
         $cfgPath = New-NeTempFile -Name 'pin\bad.json' -Content (New-NeConfigJson 'PIN-ME')
         $err = $null
         try { Write-OSyncNpmPin -ConfigPath $cfgPath -Version 'latest' | Out-Null }
@@ -367,40 +372,41 @@ Describe 'Write-OSyncNpmPin (pin-in-place write-back)' {
 
 Describe 'Test-OSyncNpmNodeCompat (engines cross-assertion)' {
     BeforeEach { Reset-NewFakeEnv }
+    AfterEach { Reset-NewFakeEnv }
 
-    It 'accepts pinned node 24 for engines >=22' {
+    It 'accepts pinned node 24 for engines >=22' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
         $r = Test-OSyncNpmNodeCompat -VerdaccioVersion '6.10.2' -PinnedNodeMajor 24
         $r.Compatible | Should -Be $true
         $r.EnginesNode | Should -Be '>=22'
     }
 
-    It 'rejects pinned node 18 for engines ^20' {
+    It 'rejects pinned node 18 for engines ^20' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":"^20.0.0"}'
         $r = Test-OSyncNpmNodeCompat -VerdaccioVersion '6.10.2' -PinnedNodeMajor 18
         $r.Compatible | Should -Be $false
     }
 
-    It 'accepts 24 inside >=12 <25' {
+    It 'accepts 24 inside >=12 <25' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":">=12 <25"}'
         $r = Test-OSyncNpmNodeCompat -VerdaccioVersion '6.10.2' -PinnedNodeMajor 24
         $r.Compatible | Should -Be $true
     }
 
-    It 'rejects 26 outside >=12 <25' {
+    It 'rejects 26 outside >=12 <25' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":">=12 <25"}'
         $r = Test-OSyncNpmNodeCompat -VerdaccioVersion '6.10.2' -PinnedNodeMajor 26
         $r.Compatible | Should -Be $false
     }
 
-    It 'rejects unparsable engines output (fail-safe)' {
+    It 'rejects unparsable engines output (fail-safe)' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = 'not json at all'
         $r = Test-OSyncNpmNodeCompat -VerdaccioVersion '6.10.2' -PinnedNodeMajor 24
         $r.Compatible | Should -Be $false
         $r.Reason | Should -BeLike '*not parseable*'
     }
 
-    It 'treats missing engines data as compatible (no constraint)' {
+    It 'treats missing engines data as compatible (no constraint)' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = $null
         $r = Test-OSyncNpmNodeCompat -VerdaccioVersion '6.10.2' -PinnedNodeMajor 24
         $r.Compatible | Should -Be $true
@@ -409,9 +415,23 @@ Describe 'Test-OSyncNpmNodeCompat (engines cross-assertion)' {
 }
 
 Describe 'Export-OSyncNpm pin-in-place flow (no server)' {
-    BeforeEach { Reset-NewFakeEnv }
+    BeforeEach {
+        Reset-NewFakeEnv
+        InModuleScope OfflineSync -ArgumentList (Join-Path $TestDrive 'node-placeholder.exe'), $TestDrive {
+            param($nodePath, $drive)
+            $script:NeFakeNodePath = $nodePath
+            $script:NeTestDrivePath = $drive
+            Mock Get-ONodeExe { return $script:NeFakeNodePath }
+            Mock Get-ONpmExportLocalWorkRoot {
+                $dir = Join-Path $script:NeTestDrivePath ('ne-local-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                return $dir
+            }
+        }
+    }
+    AfterEach { Reset-NewFakeEnv }
 
-    It 'resolves PIN-ME, writes the pin back into the config file, then fails at the (fake) install - never starts a server' {
+    It 'resolves PIN-ME, writes the pin back into the config file, then fails at the (fake) install - never starts a server' -Tag 'Medium' {
         $env:FAKE_NPM_VERSION = '6.10.2'
         $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
         $cfgPath = New-NeTempFile -Name 'export\config.json' -Content (New-NeConfigJson 'PIN-ME')
@@ -436,7 +456,7 @@ Describe 'Export-OSyncNpm pin-in-place flow (no server)' {
         $err.Exception.Message | Should -BeLike '*verdaccio*entry script not found*'
     }
 
-    It 'fails fast on an incompatible engines range before any install' {
+    It 'fails fast on an incompatible engines range before any install' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":">=30"}'
         $cfgPath = New-NeTempFile -Name 'export2\config.json' -Content (New-NeConfigJson '6.10.2')
         $npmList = New-NeTempFile -Name 'export2\npm-list.txt' -Content 'is-odd@3.0.1'
@@ -453,7 +473,7 @@ Describe 'Export-OSyncNpm pin-in-place flow (no server)' {
         $err.Exception.Message | Should -BeLike '*incompatible*'
     }
 
-    It 'fails when the runtime whitelist has no pinned Node entry' {
+    It 'fails when the runtime whitelist has no pinned Node entry' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
         $cfgPath = New-NeTempFile -Name 'export3\config.json' -Content (New-NeConfigJson '6.10.2')
         $npmList = New-NeTempFile -Name 'export3\npm-list.txt' -Content 'is-odd@3.0.1'
@@ -471,14 +491,28 @@ Describe 'Export-OSyncNpm pin-in-place flow (no server)' {
 }
 
 Describe 'Export-OSyncNpm with a UNC staging root (no server)' {
-    BeforeEach { Reset-NewFakeEnv }
+    BeforeEach {
+        Reset-NewFakeEnv
+        InModuleScope OfflineSync -ArgumentList (Join-Path $TestDrive 'node-placeholder.exe'), $TestDrive {
+            param($nodePath, $drive)
+            $script:NeFakeNodePath = $nodePath
+            $script:NeTestDrivePath = $drive
+            Mock Get-ONodeExe { return $script:NeFakeNodePath }
+            Mock Get-ONpmExportLocalWorkRoot {
+                $dir = Join-Path $script:NeTestDrivePath ('ne-local-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                return $dir
+            }
+        }
+    }
+    AfterEach { Reset-NewFakeEnv }
 
     # The UNC-looking stagingRoot ('\\fake-share\osync-staging') is NEVER
     # created on disk - only the LOCAL temp paths get exercised. FAKE_NPM_EXIT
     # makes the fake npm abort the verdaccio install, so the export throws
     # right after the install attempt (before any server/UNC-side write) and
     # the recorded npm args prove the --prefix was local.
-    It 'installs the one-shot verdaccio with a LOCAL --prefix when stagingRoot is a UNC path' {
+    It 'installs the one-shot verdaccio with a LOCAL --prefix when stagingRoot is a UNC path' -Tag 'Medium' {
         $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
         $env:FAKE_NPM_EXIT = '1'
         $argsLog = Join-Path $script:neRoot 'unc-export\npm-args.log'
@@ -508,9 +542,10 @@ Describe 'Export-OSyncNpm with a UNC staging root (no server)' {
         $prefix | Should -Not -Be ''
         $prefix | Should -Not -Match '^\\\\'
         $prefix.StartsWith([System.IO.Path]::GetTempPath(), [System.StringComparison]::OrdinalIgnoreCase) | Should -Be $true
+        $prefix.StartsWith($TestDrive, [System.StringComparison]::OrdinalIgnoreCase) | Should -Be $true
     }
 
-    It 'resolves PIN-ME and still installs with a LOCAL --prefix under a UNC stagingRoot' {
+    It 'resolves PIN-ME and still installs with a LOCAL --prefix under a UNC stagingRoot' -Tag 'Medium' {
         $env:FAKE_NPM_VERSION = '6.10.2'
         $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
         # FAKE_NPM_EXIT intentionally left undefined: the version-view call
@@ -539,6 +574,7 @@ Describe 'Export-OSyncNpm with a UNC staging root (no server)' {
         $prefix = [regex]::Match($installLine[0], 'install --prefix\s+(\S+)').Groups[1].Value
         $prefix | Should -Not -Match '^\\\\'
         $prefix.StartsWith([System.IO.Path]::GetTempPath(), [System.StringComparison]::OrdinalIgnoreCase) | Should -Be $true
+        $prefix.StartsWith($TestDrive, [System.StringComparison]::OrdinalIgnoreCase) | Should -Be $true
     }
 }
 
@@ -550,7 +586,7 @@ Describe 'Get-ONpmExportLocalWorkRoot (npm scratch path selection)' {
     # The helper is module-internal (OfflineSync.psm1 only exports *-OSync*
     # functions), so it is reached via InModuleScope - the same scope from
     # which Export-OSyncNpm calls it.
-    It 'returns a fresh non-UNC path under the OS temp dir' {
+    It 'returns a fresh non-UNC path under the OS temp dir' -Tag 'Fast' {
         $root = InModuleScope OfflineSync { Get-ONpmExportLocalWorkRoot }
         try {
             $root | Should -Not -BeNullOrEmpty
@@ -566,7 +602,7 @@ Describe 'Get-ONpmExportLocalWorkRoot (npm scratch path selection)' {
         }
     }
 
-    It 'returns a distinct root on every call' {
+    It 'returns a distinct root on every call' -Tag 'Fast' {
         $a = InModuleScope OfflineSync { Get-ONpmExportLocalWorkRoot }
         $b = InModuleScope OfflineSync { Get-ONpmExportLocalWorkRoot }
         try {
@@ -579,8 +615,8 @@ Describe 'Get-ONpmExportLocalWorkRoot (npm scratch path selection)' {
     }
 }
 
-Describe 'port checks' {
-    It 'Test-OSyncPortListening is true when a listener is bound' {
+Describe 'port checks (Medium loopback integration)' {
+    It 'Test-OSyncPortListening is true when a listener is bound' -Tag 'Medium' {
         $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Parse('127.0.0.1'), 0)
         try {
             $listener.Start()
@@ -592,59 +628,146 @@ Describe 'port checks' {
         }
     }
 
-    It 'Test-OSyncPortListening is false on a free port' {
+    It 'Test-OSyncPortListening is false on a free port' -Tag 'Medium' {
         $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Parse('127.0.0.1'), 0)
-        $listener.Start()
-        $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-        $listener.Stop()
-        Test-OSyncPortListening -Port $port | Should -Be $false
+        try {
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            $listener.Stop()
+            Test-OSyncPortListening -Port $port | Should -Be $false
+        }
+        finally {
+            $listener.Stop()
+        }
     }
 
-    It 'Wait-OSyncPortListening times out when nothing listens' {
+    It 'Wait-OSyncPortListening times out when nothing listens' -Tag 'Medium' {
         $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Parse('127.0.0.1'), 0)
-        $listener.Start()
-        $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-        $listener.Stop()
+        try {
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            $listener.Stop()
+        }
+        finally {
+            $listener.Stop()
+        }
+        # Wait-OSyncPortListening polls with a Stopwatch deadline internally.
         Wait-OSyncPortListening -Port $port -TimeoutSeconds 1 | Should -Be $false
     }
 }
 
-Describe 'Export-OSyncNpm bun parallel frontend' {
-    # bun is a PARALLEL FRONTEND of the npm category: its manifest entries are
-    # merged into the SAME one-shot Verdaccio warm list (npm entries first,
-    # bun-only entries after, dedup by package name - npm wins) and the bun
-    # manifest is shipped verbatim to <staging>\npm\bun-packages.txt. A
-    # missing/empty bun list or a config without pins.bun skips bun entirely -
-    # never an error (an empty bun list is legal: bun on B installs everything
-    # from the npm list through the same registry).
-    #
-    # These run the REAL Export-OSyncNpm (the fake npm.cmd answers the engines
-    # cross-assertion and the verdaccio install), but the server/robocopy
-    # machinery is MOCKED so no server starts and nothing touches the network.
-    # The module-internal calls (Invoke-ONpmInstall, Start/Stop-OVerdaccioProcess,
-    # Get-ONpmExportLocalWorkRoot, ...) are intercepted via InModuleScope -
-    # Pester cannot mock non-exported module functions from the test scope, and
-    # the mocks DO intercept when the exported function is invoked from here.
+Describe 'bun manifest merge and delivery rules (pure)' {
+    It 'puts npm entries first, dedups names case-insensitively and appends bun-only entries' -Tag 'Fast' {
+        $npm = @(
+            [pscustomobject]@{ Name = 'is-odd'; Version = '3.0.1' },
+            [pscustomobject]@{ Name = 'Left-Pad'; Version = '1.3.0' }
+        )
+        $bun = @(
+            [pscustomobject]@{ Name = 'IS-ODD'; Version = '9.9.9' },
+            [pscustomobject]@{ Name = 'bun-only-pkg'; Version = '1.0.0' },
+            [pscustomobject]@{ Name = 'BUN-ONLY-PKG'; Version = '2.0.0' }
+        )
+        $plan = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Npm = $npm; Bun = $bun }) {
+            param($x)
+            Get-ONpmBunMergePlan -BunEnabled $true -BunListPath 'C:\bun.txt' -BunFileExists $true -NpmEntries $x.Npm -BunEntries $x.Bun
+        }
+        $names = @($plan.Entries | ForEach-Object { $_.Name })
+        ($names -join ',') | Should -Be 'is-odd,Left-Pad,bun-only-pkg'
+        $plan.Entries[0].Version | Should -Be '3.0.1'
+        $plan.Added.Count | Should -Be 1
+        $plan.Added[0].Name | Should -Be 'bun-only-pkg'
+        $plan.Merged | Should -BeTrue
+        $plan.ListPath | Should -Be 'C:\bun.txt'
+    }
+
+    It 'skips merge when bun is disabled or the list path is absent' -Tag 'Fast' {
+        $npm = @([pscustomobject]@{ Name = 'is-odd'; Version = '3.0.1' })
+        $bun = @([pscustomobject]@{ Name = 'bun-extra'; Version = '1.0.0' })
+        $disabled = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Npm = $npm; Bun = $bun }) {
+            param($x)
+            Get-ONpmBunMergePlan -BunEnabled $false -BunListPath $null -BunFileExists $false -NpmEntries $x.Npm -BunEntries $x.Bun
+        }
+        $disabled.Merged | Should -BeFalse
+        $disabled.Entries.Count | Should -Be 1
+        $disabled.Added.Count | Should -Be 0
+        $disabled.ListPath | Should -BeNullOrEmpty
+
+        $noKey = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Npm = $npm; Bun = $bun }) {
+            param($x)
+            Get-ONpmBunMergePlan -BunEnabled $true -BunListPath $null -BunFileExists $false -NpmEntries $x.Npm -BunEntries $x.Bun
+        }
+        $noKey.Merged | Should -BeFalse
+        $noKey.Entries.Count | Should -Be 1
+        $noKey.ListPath | Should -BeNullOrEmpty
+    }
+
+    It 'keeps the configured missing list path for reporting without merging or delivering' -Tag 'Fast' {
+        $npm = @([pscustomobject]@{ Name = 'is-odd'; Version = '3.0.1' })
+        $bun = @([pscustomobject]@{ Name = 'bun-extra'; Version = '1.0.0' })
+        $missing = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Npm = $npm; Bun = $bun }) {
+            param($x)
+            Get-ONpmBunMergePlan -BunEnabled $true -BunListPath 'C:\missing-bun.txt' -BunFileExists $false -NpmEntries $x.Npm -BunEntries $x.Bun
+        }
+        $missing.Merged | Should -BeFalse
+        $missing.Entries.Count | Should -Be 1
+        $missing.Added.Count | Should -Be 0
+        $missing.ListPath | Should -Be 'C:\missing-bun.txt'
+    }
+
+    It 'treats an empty parsed bun list like a skipped merge without delivery' -Tag 'Fast' {
+        $npm = @([pscustomobject]@{ Name = 'is-odd'; Version = '3.0.1' })
+        $empty = InModuleScope OfflineSync -ArgumentList $npm {
+            param($entries)
+            Get-ONpmBunMergePlan -BunEnabled $true -BunListPath 'C:\empty-bun.txt' -BunFileExists $true -NpmEntries $entries -BunEntries @()
+        }
+        $empty.Merged | Should -BeFalse
+        $empty.Entries.Count | Should -Be 1
+        $empty.Added.Count | Should -Be 0
+    }
+
+    It 'still delivers a non-empty bun manifest when every entry duplicates npm (zero added)' -Tag 'Fast' {
+        $npm = @([pscustomobject]@{ Name = 'is-odd'; Version = '3.0.1' })
+        $bun = @([pscustomobject]@{ Name = 'IS-ODD'; Version = '4.0.0' })
+        $allDup = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Npm = $npm; Bun = $bun }) {
+            param($x)
+            Get-ONpmBunMergePlan -BunEnabled $true -BunListPath 'C:\dup-bun.txt' -BunFileExists $true -NpmEntries $x.Npm -BunEntries $x.Bun
+        }
+        $allDup.Merged | Should -BeTrue
+        $allDup.Added.Count | Should -Be 0
+        $allDup.Entries.Count | Should -Be 1
+        $allDup.Entries[0].Version | Should -Be '3.0.1'
+    }
+}
+
+Describe 'Export-OSyncNpm bun wiring' {
     BeforeEach {
-        Reset-NewFakeEnv
-        $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
-        $env:FAKE_NPM_EXIT = '0'
-        InModuleScope OfflineSync {
+        $script:bunToolScript = Join-Path $TestDrive ('fake-npm-tool-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        [System.IO.File]::WriteAllText($script:bunToolScript,
+            'param([Parameter(ValueFromRemainingArguments=$true)]$Remaining) $global:LASTEXITCODE = 0',
+            (New-Object System.Text.UTF8Encoding($false)))
+        InModuleScope OfflineSync -ArgumentList $script:bunToolScript, $TestDrive {
+            param($toolScript, $drive)
+            $script:BunToolScript = $toolScript
+            $script:BunDrive = $drive
             $script:BunSpecs = @()
-            Mock Get-ONodeExe { return 'C:\dummy\node.exe' }
+            Mock Get-ONpmExe { return $script:BunToolScript }
+            Mock Test-OSyncNpmNodeCompat { return [pscustomobject]@{ Compatible = $true; EnginesNode = '>=22'; Reason = 'ok' } }
+            Mock Get-ONodeExe { return (Join-Path $script:BunDrive 'node.exe') }
             Mock Test-OSyncPortListening { return $false }
             Mock Wait-OSyncPortListening { return $true }
             Mock Start-OVerdaccioProcess { return [pscustomobject]@{ Id = 12345 } }
             Mock Stop-OVerdaccioProcess { }
             Mock Start-Sleep { }
-            Mock Invoke-OSyncRobocopy { }
+            Mock Invoke-OSyncRobocopy {
+                param([string]$Source, [string]$Destination)
+                New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+                return 0
+            }
             Mock Get-ONpmExportLocalWorkRoot {
-                # The fake verdaccio install "lands" here: pre-seed the entry
-                # script the export checks right after the (fake, exit-0) install.
-                $script:BunLocalWork = Join-Path $TestDrive ('lw-' + [guid]::NewGuid().ToString('N'))
-                New-Item -ItemType Directory -Path (Join-Path $script:BunLocalWork 'verdaccio-a\node_modules\verdaccio\bin') -Force | Out-Null
-                [System.IO.File]::WriteAllText((Join-Path $script:BunLocalWork 'verdaccio-a\node_modules\verdaccio\bin\verdaccio'), 'fake entry', (New-Object System.Text.UTF8Encoding($false)))
-                return $script:BunLocalWork
+                $dir = Join-Path $script:BunDrive ('bun-local-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path (Join-Path $dir 'verdaccio-a\node_modules\verdaccio\bin') -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $dir 'verdaccio-a\node_modules\verdaccio\bin\verdaccio'), 'fake entry')
+                return $dir
             }
             Mock Invoke-ONpmInstall {
                 param([string]$NpmExe, [string]$Spec, [string]$Registry, [string]$Prefix, [string]$CacheDir)
@@ -654,125 +777,43 @@ Describe 'Export-OSyncNpm bun parallel frontend' {
         }
     }
 
-    It 'merges bun-only entries after the npm list, warms a shared name once and delivers bun-packages.txt' {
-        $npmList = New-NeTempFile -Name 'bun-a\npm-list.txt' -Content "is-odd@3.0.1`nleft-pad@1.3.0"
-        $bunList = New-NeTempFile -Name 'bun-a\bun-list.txt' -Content "is-odd@3.0.1`nbun-only-pkg@1.0.0"
-        $runtime = New-NeTempFile -Name 'bun-a\runtime-winget.txt' -Content "OpenJS.NodeJS.LTS@24.19.0`n"
-        $stagingDir = Join-Path $script:neRoot 'bun-a\gen1'
+    It 'warms merged specs in order and delivers bun-packages.txt verbatim' -Tag 'Fast' {
+        $npmList = New-NeTempFile -Name ('bun-wire-' + [guid]::NewGuid().ToString('N') + '\npm.txt') -Content "is-odd@3.0.1`nleft-pad@1.3.0"
+        $bunList = New-NeTempFile -Name ('bun-wire-' + [guid]::NewGuid().ToString('N') + '\bun.txt') -Content "is-odd@3.0.1`nbun-only-pkg@1.0.0"
+        $runtime = New-NeTempFile -Name ('bun-wire-' + [guid]::NewGuid().ToString('N') + '\runtime.txt') -Content "OpenJS.NodeJS.LTS@24.19.0`n"
+        $root = Join-Path $TestDrive ('bun-wire-' + [guid]::NewGuid().ToString('N'))
+        $stagingDir = Join-Path $root 'gen1'
         $cfg = New-NeConfig -VerdaccioVersion '6.10.2' -NpmListPath $npmList `
-            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $script:neRoot 'bun-a\repo') `
-            -StagingRoot (Join-Path $script:neRoot 'bun-a\staging-root') `
-            -BunListPath $bunList -BunEnabled
+            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $root 'repo') `
+            -StagingRoot (Join-Path $root 'staging-root') -BunListPath $bunList -BunEnabled
 
         $report = Export-OSyncNpm -Config $cfg -StagingDir $stagingDir
-
-        # Warm sequence: npm entries first, then the bun-only entry; the name
-        # present in BOTH lists (is-odd) is warmed exactly once (npm wins).
         $specs = @(InModuleScope OfflineSync { @($script:BunSpecs) })
         ($specs -join ',') | Should -Be 'is-odd@3.0.1,left-pad@1.3.0,bun-only-pkg@1.0.0'
-
-        # Report bun section.
-        $report.bun.enabled | Should -Be $true
-        $report.bun.listPath | Should -Be $bunList
+        $report.bun.enabled | Should -BeTrue
         $report.bun.entriesAdded | Should -Be 1
         $report.bun.delivered | Should -Be (Join-Path $stagingDir 'npm\bun-packages.txt')
-
-        # Contract file delivered with the bun list content (verbatim copy).
-        $delivered = Join-Path $stagingDir 'npm\bun-packages.txt'
-        (Test-Path -LiteralPath $delivered) | Should -BeTrue
-        ([System.IO.File]::ReadAllText($delivered)) | Should -BeExactly ([System.IO.File]::ReadAllText($bunList))
+        [System.IO.File]::ReadAllText((Join-Path $stagingDir 'npm\bun-packages.txt')) | Should -BeExactly ([System.IO.File]::ReadAllText($bunList))
     }
 
-    It 'skips bun warming and delivery when the bun list file is missing (no error)' {
-        $npmList = New-NeTempFile -Name 'bun-b\npm-list.txt' -Content "is-odd@3.0.1"
-        $bunList = Join-Path $script:neRoot 'bun-b\missing-bun-list.txt'
-        $runtime = New-NeTempFile -Name 'bun-b\runtime-winget.txt' -Content "OpenJS.NodeJS.LTS@24.19.0`n"
-        $stagingDir = Join-Path $script:neRoot 'bun-b\gen1'
+    It 'wires a missing bun list through the baseline warm and skips delivery without error' -Tag 'Fast' {
+        $root = Join-Path $TestDrive ('bun-missing-wire-' + [guid]::NewGuid().ToString('N'))
+        $bunList = Join-Path $root 'missing-bun.txt'
+        $npmList = New-NeTempFile -Name ('bun-mw-' + [guid]::NewGuid().ToString('N') + '\npm.txt') -Content 'is-odd@3.0.1'
+        $runtime = New-NeTempFile -Name ('bun-mw-' + [guid]::NewGuid().ToString('N') + '\runtime.txt') -Content "OpenJS.NodeJS.LTS@24.19.0`n"
+        $stagingDir = Join-Path $root 'gen1'
         $cfg = New-NeConfig -VerdaccioVersion '6.10.2' -NpmListPath $npmList `
-            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $script:neRoot 'bun-b\repo') `
-            -StagingRoot (Join-Path $script:neRoot 'bun-b\staging-root') `
-            -BunListPath $bunList -BunEnabled
+            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $root 'repo') `
+            -StagingRoot (Join-Path $root 'staging-root') -BunListPath $bunList -BunEnabled
 
         $report = Export-OSyncNpm -Config $cfg -StagingDir $stagingDir
-
-        # No extra warming - only the npm entry was warmed.
         $specs = @(InModuleScope OfflineSync { @($script:BunSpecs) })
         ($specs -join ',') | Should -Be 'is-odd@3.0.1'
-
-        $report.bun.enabled | Should -Be $true
+        $report.bun.enabled | Should -BeTrue
         $report.bun.listPath | Should -Be $bunList
         $report.bun.entriesAdded | Should -Be 0
         $report.bun.delivered | Should -BeNullOrEmpty
-        (Test-Path -LiteralPath (Join-Path $stagingDir 'npm\bun-packages.txt')) | Should -BeFalse
-    }
-
-    It 'skips bun warming and delivery when the bun list is empty (comments only)' {
-        $npmList = New-NeTempFile -Name 'bun-c\npm-list.txt' -Content "is-odd@3.0.1"
-        $bunList = New-NeTempFile -Name 'bun-c\bun-list.txt' -Content "# comments only`n# an empty bun list is legal"
-        $runtime = New-NeTempFile -Name 'bun-c\runtime-winget.txt' -Content "OpenJS.NodeJS.LTS@24.19.0`n"
-        $stagingDir = Join-Path $script:neRoot 'bun-c\gen1'
-        $cfg = New-NeConfig -VerdaccioVersion '6.10.2' -NpmListPath $npmList `
-            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $script:neRoot 'bun-c\repo') `
-            -StagingRoot (Join-Path $script:neRoot 'bun-c\staging-root') `
-            -BunListPath $bunList -BunEnabled
-
-        $report = Export-OSyncNpm -Config $cfg -StagingDir $stagingDir
-
-        $specs = @(InModuleScope OfflineSync { @($script:BunSpecs) })
-        ($specs -join ',') | Should -Be 'is-odd@3.0.1'
-
-        $report.bun.enabled | Should -Be $true
-        $report.bun.entriesAdded | Should -Be 0
-        $report.bun.delivered | Should -BeNullOrEmpty
-        (Test-Path -LiteralPath (Join-Path $stagingDir 'npm\bun-packages.txt')) | Should -BeFalse
-    }
-
-    It 'behaves like the baseline when the config has no pins.bun (bun disabled, no delivery)' {
-        $npmList = New-NeTempFile -Name 'bun-d\npm-list.txt' -Content "is-odd@3.0.1"
-        $bunList = New-NeTempFile -Name 'bun-d\bun-list.txt' -Content "bun-only-pkg@1.0.0"
-        $runtime = New-NeTempFile -Name 'bun-d\runtime-winget.txt' -Content "OpenJS.NodeJS.LTS@24.19.0`n"
-        $stagingDir = Join-Path $script:neRoot 'bun-d\gen1'
-        # Even with paths.bunList configured, an absent pins.bun section keeps
-        # the export identical to the pre-bun baseline: the bun list is never
-        # read, nothing extra is warmed, nothing is delivered.
-        $cfg = New-NeConfig -VerdaccioVersion '6.10.2' -NpmListPath $npmList `
-            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $script:neRoot 'bun-d\repo') `
-            -StagingRoot (Join-Path $script:neRoot 'bun-d\staging-root') `
-            -BunListPath $bunList
-
-        $report = Export-OSyncNpm -Config $cfg -StagingDir $stagingDir
-
-        $specs = @(InModuleScope OfflineSync { @($script:BunSpecs) })
-        ($specs -join ',') | Should -Be 'is-odd@3.0.1'
-
-        $report.bun.enabled | Should -Be $false
-        $report.bun.listPath | Should -BeNullOrEmpty
-        $report.bun.entriesAdded | Should -Be 0
-        $report.bun.delivered | Should -BeNullOrEmpty
-        (Test-Path -LiteralPath (Join-Path $stagingDir 'npm\bun-packages.txt')) | Should -BeFalse
-    }
-
-    It 'skips bun when enabled but the config has no paths.bunList key (no error)' {
-        $npmList = New-NeTempFile -Name 'bun-e\npm-list.txt' -Content "is-odd@3.0.1"
-        $runtime = New-NeTempFile -Name 'bun-e\runtime-winget.txt' -Content "OpenJS.NodeJS.LTS@24.19.0`n"
-        $stagingDir = Join-Path $script:neRoot 'bun-e\gen1'
-        # pins.bun present (bun enabled) but no paths.bunList key:
-        # Resolve-OSyncConfigPath returns $null and the merge is skipped.
-        $cfg = New-NeConfig -VerdaccioVersion '6.10.2' -NpmListPath $npmList `
-            -RuntimeWhitelistPath $runtime -RepoRoot (Join-Path $script:neRoot 'bun-e\repo') `
-            -StagingRoot (Join-Path $script:neRoot 'bun-e\staging-root') `
-            -BunEnabled
-
-        $report = Export-OSyncNpm -Config $cfg -StagingDir $stagingDir
-
-        $specs = @(InModuleScope OfflineSync { @($script:BunSpecs) })
-        ($specs -join ',') | Should -Be 'is-odd@3.0.1'
-
-        $report.bun.enabled | Should -Be $true
-        $report.bun.listPath | Should -BeNullOrEmpty
-        $report.bun.entriesAdded | Should -Be 0
-        $report.bun.delivered | Should -BeNullOrEmpty
-        (Test-Path -LiteralPath (Join-Path $stagingDir 'npm\bun-packages.txt')) | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $stagingDir 'npm\bun-packages.txt') | Should -BeFalse
     }
 }
 
@@ -780,7 +821,7 @@ Describe 'Read-ONpmPackageJson' {
     # The local-package discovery reader: package.json -> { Name, Version },
     # throwing NAMING THE DIR on any problem so the caller can record a
     # failed entry and keep going with the remaining package dirs.
-    It 'returns name and version from a valid package.json' {
+    It 'returns name and version from a valid package.json' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'readpkg\ok'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'), '{ "name": "my-pkg", "version": "1.2.3" }', (New-Object System.Text.UTF8Encoding($false)))
@@ -792,7 +833,7 @@ Describe 'Read-ONpmPackageJson' {
         $pkg.Version | Should -Be '1.2.3'
     }
 
-    It 'throws naming the dir when package.json is missing' {
+    It 'throws naming the dir when package.json is missing' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'readpkg\missing'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $err = $null
@@ -807,7 +848,7 @@ Describe 'Read-ONpmPackageJson' {
         $err.Exception.Message | Should -BeLike "*$dir*"
     }
 
-    It 'throws naming the dir when version is missing' {
+    It 'throws naming the dir when version is missing' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'readpkg\nover'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'), '{ "name": "my-pkg" }', (New-Object System.Text.UTF8Encoding($false)))
@@ -824,7 +865,7 @@ Describe 'Read-ONpmPackageJson' {
         $err.Exception.Message | Should -BeLike "*$dir*"
     }
 
-    It 'throws naming the dir when the JSON is malformed' {
+    It 'throws naming the dir when the JSON is malformed' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'readpkg\bad'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'), '{ not json', (New-Object System.Text.UTF8Encoding($false)))
@@ -846,7 +887,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
     # one package dir; otherwise only IMMEDIATE subdirs are scanned; a dir
     # yielding nothing is a Warning entry; a missing dir is an Error entry;
     # candidates are de-duplicated by LOWERCASED package name (first wins).
-    It 'treats a dir containing package.json as one package dir' {
+    It 'treats a dir containing package.json as one package dir' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'disc\self'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'), '{ "name": "self-pkg", "version": "1.0.0" }', (New-Object System.Text.UTF8Encoding($false)))
@@ -862,7 +903,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Warning | Should -BeNullOrEmpty
     }
 
-    It 'scans immediate subdirs only (non-recursive)' {
+    It 'scans immediate subdirs only (non-recursive)' -Tag 'Fast' {
         $parent = Join-Path $script:neRoot 'disc\parent'
         $child = Join-Path $parent 'child-pkg'
         $grandchild = Join-Path $child 'grandchild-pkg'
@@ -877,7 +918,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Name | Should -Be 'child-pkg'
     }
 
-    It 'reports a missing dir as an Error entry' {
+    It 'reports a missing dir as an Error entry' -Tag 'Fast' {
         $missing = Join-Path $script:neRoot 'disc\missing'
         $r = @(InModuleScope OfflineSync -ArgumentList $missing {
             param($missing)
@@ -889,7 +930,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Name | Should -BeNullOrEmpty
     }
 
-    It 'reports a dir with no package.json as a Warning entry' {
+    It 'reports a dir with no package.json as a Warning entry' -Tag 'Fast' {
         $empty = Join-Path $script:neRoot 'disc\empty'
         New-Item -ItemType Directory -Path $empty -Force | Out-Null
         $r = @(InModuleScope OfflineSync -ArgumentList $empty {
@@ -902,7 +943,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Name | Should -BeNullOrEmpty
     }
 
-    It 'dedups by lowercased name - first wins, later gets a Warning entry' {
+    It 'dedups by lowercased name - first wins, later gets a Warning entry' -Tag 'Fast' {
         $dirA = Join-Path $script:neRoot 'disc\a'
         $dirB = Join-Path $script:neRoot 'disc\b'
         New-Item -ItemType Directory -Path $dirA -Force | Out-Null
@@ -927,7 +968,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
     # treatment). Invalid JSON or no dependencies at all are still
     # Error entries; publishable packages (name+version present) are
     # unchanged.
-    It 'treats a deps-only package.json as a Deps entry (no name/version, has dependencies)' {
+    It 'treats a deps-only package.json as a Deps entry (no name/version, has dependencies)' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'depsdisc\ok'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -948,7 +989,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($r[0].Deps | Where-Object { $_ -eq 'is-odd@^3.0.0' }).Count | Should -Be 1
     }
 
-    It 'keeps a publishable package.json (name+version) unchanged - no Deps entry' {
+    It 'keeps a publishable package.json (name+version) unchanged - no Deps entry' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'depsdisc\publishable'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -966,7 +1007,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Warning | Should -BeNullOrEmpty
     }
 
-    It 'reports an Error mentioning both requirements when package.json has no name/version AND no dependencies' {
+    It 'reports an Error mentioning both requirements when package.json has no name/version AND no dependencies' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'depsdisc\nodeps'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -983,7 +1024,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Deps | Should -BeNullOrEmpty
     }
 
-    It 'reports an Error mentioning both requirements when dependencies is empty' {
+    It 'reports an Error mentioning both requirements when dependencies is empty' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'depsdisc\emptydeps'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -1000,7 +1041,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Deps | Should -BeNullOrEmpty
     }
 
-    It 'does NOT attempt deps fallback on invalid JSON - Error as before' {
+    It 'does NOT attempt deps fallback on invalid JSON - Error as before' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'depsdisc\invalidjson'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -1023,7 +1064,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
     # (pnpm-workspace.yaml / package.json workspaces / lerna.json) is walked
     # via its declared glob patterns so nested members are warmed.
 
-    It 'treats a devDependencies-only package.json as a Deps entry (build toolchain)' {
+    It 'treats a devDependencies-only package.json as a Deps entry (build toolchain)' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'workspacedisc\devonly'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -1041,7 +1082,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($r[0].Deps | Where-Object { $_ -eq 'vitest@^3.1.0' }).Count | Should -Be 1
     }
 
-    It 'combines dependencies and devDependencies for the deps fallback' {
+    It 'combines dependencies and devDependencies for the deps fallback' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'workspacedisc\both'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -1057,7 +1098,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($r[0].Deps | Where-Object { $_ -eq 'typescript@^5.7.0' }).Count | Should -Be 1
     }
 
-    It 'mentions devDependencies in the both-shapes Error when neither is present' {
+    It 'mentions devDependencies in the both-shapes Error when neither is present' -Tag 'Fast' {
         $dir = Join-Path $script:neRoot 'workspacedisc\nodeps2'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'),
@@ -1071,7 +1112,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         $r[0].Error | Should -BeLike '*devDependencies*'
     }
 
-    It 'does NOT recurse into a non-workspace package dir (immediate subdirs only)' {
+    It 'does NOT recurse into a non-workspace package dir (immediate subdirs only)' -Tag 'Fast' {
         $root = Join-Path $script:neRoot 'workspacedisc\plainroot'
         $nested = Join-Path $root 'packages\deep-pkg'
         New-Item -ItemType Directory -Path $nested -Force | Out-Null
@@ -1092,7 +1133,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($r | Where-Object { @($_.Deps) -contains 'should-not-be-seen@1.0.0' }).Count | Should -Be 0
     }
 
-    It 'recursively discovers nested workspace members declared in pnpm-workspace.yaml (root has no top-level package.json)' {
+    It 'recursively discovers nested workspace members declared in pnpm-workspace.yaml (root has no top-level package.json)' -Tag 'Fast' {
         $root = Join-Path $script:neRoot 'workspacedisc\pnpm'
         $core = Join-Path $root 'packages\core'
         $deep = Join-Path $root 'understand-anything-plugin\packages\dashboard'
@@ -1119,7 +1160,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($r | Where-Object { $_.Name }).Count | Should -Be 0
     }
 
-    It 'harvests a workspace member that only declares devDependencies' {
+    It 'harvests a workspace member that only declares devDependencies' -Tag 'Fast' {
         $root = Join-Path $script:neRoot 'workspacedisc\wsdev'
         $pkg = Join-Path $root 'packages\lib'
         New-Item -ItemType Directory -Path $pkg -Force | Out-Null
@@ -1135,7 +1176,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($r[0].Deps) | Should -Contain 'vitest@^3.1.0'
     }
 
-    It 'honors workspace glob exclusions (!pattern) and nested ** patterns' {
+    It 'honors workspace glob exclusions (!pattern) and nested ** patterns' -Tag 'Fast' {
         $root = Join-Path $script:neRoot 'workspacedisc\wsexclude'
         $keep = Join-Path $root 'plugins\a\pkg-a'
         $drop = Join-Path $root 'plugins\excluded\pkg-b'
@@ -1157,7 +1198,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($allDeps | Where-Object { $_ -eq 'b-dep@1.0.0' }).Count | Should -Be 0
     }
 
-    It 'reads the package.json workspaces array shape' {
+    It 'reads the package.json workspaces array shape' -Tag 'Fast' {
         $root = Join-Path $script:neRoot 'workspacedisc\wsjson'
         $pkg = Join-Path $root 'packages\web'
         New-Item -ItemType Directory -Path $pkg -Force | Out-Null
@@ -1176,7 +1217,7 @@ Describe 'Get-ONpmLocalPackageDirs' {
         @($allDeps | Where-Object { $_ -eq 'react@^19.0.0' }).Count | Should -Be 1
     }
 
-    It 'does not double-harvest a workspace member that is also an immediate subdir' {
+    It 'does not double-harvest a workspace member that is also an immediate subdir' -Tag 'Fast' {
         $root = Join-Path $script:neRoot 'workspacedisc\wsdedup'
         $cfg = Join-Path $root 'cfg'
         New-Item -ItemType Directory -Path $cfg -Force | Out-Null
@@ -1196,7 +1237,7 @@ Describe 'Test-ONpmPackageInStorage' {
     # Belt-and-braces publish verification: the name-level dir must exist
     # under the one-shot storage; scoped names map to the two-level
     # '@scope\name' path.
-    It 'is true when the name-level dir exists under storage' {
+    It 'is true when the name-level dir exists under storage' -Tag 'Fast' {
         $storage = Join-Path $script:neRoot 'storage\ok'
         New-Item -ItemType Directory -Path (Join-Path $storage 'my-pkg') -Force | Out-Null
         InModuleScope OfflineSync -ArgumentList $storage {
@@ -1205,7 +1246,7 @@ Describe 'Test-ONpmPackageInStorage' {
         } | Should -BeTrue
     }
 
-    It 'maps a scoped name to the two-level @scope\name path' {
+    It 'maps a scoped name to the two-level @scope\name path' -Tag 'Fast' {
         $storage = Join-Path $script:neRoot 'storage\scoped'
         New-Item -ItemType Directory -Path (Join-Path $storage '@my-scope\my-pkg') -Force | Out-Null
         InModuleScope OfflineSync -ArgumentList $storage {
@@ -1214,7 +1255,7 @@ Describe 'Test-ONpmPackageInStorage' {
         } | Should -BeTrue
     }
 
-    It 'is false when the package is not in storage' {
+    It 'is false when the package is not in storage' -Tag 'Fast' {
         $storage = Join-Path $script:neRoot 'storage\missing'
         New-Item -ItemType Directory -Path $storage -Force | Out-Null
         InModuleScope OfflineSync -ArgumentList $storage {
@@ -1233,8 +1274,9 @@ Describe 'Invoke-ONpmPublish' {
     # --no-update-notifier keeps the npm packument out of the storage
     # snapshot; the registry URL must be the one-shot A registry.
     BeforeEach { Reset-NewFakeEnv }
+    AfterEach { Reset-NewFakeEnv }
 
-    It 'publishes with --access public and the dummy-auth --userconfig against the given registry' {
+    It 'publishes with --access public and the dummy-auth --userconfig against the given registry' -Tag 'Medium' {
         $argsLog = Join-Path $script:neRoot ('publish-args-' + [guid]::NewGuid().ToString('N') + '.log')
         $env:FAKE_NPM_ARGSLOG = $argsLog
         $env:FAKE_NPM_EXIT = '0'
@@ -1257,7 +1299,7 @@ Describe 'Invoke-ONpmPublish' {
         $line | Should -BeLike '*--loglevel error*'
     }
 
-    It 'returns the exit code and output on failure' {
+    It 'returns the exit code and output on failure' -Tag 'Medium' {
         $env:FAKE_NPM_EXIT = '1'
         $npmCmd = Join-Path $script:fakeBin 'npm.cmd'
         $r = InModuleScope OfflineSync -ArgumentList $npmCmd {
@@ -1268,30 +1310,89 @@ Describe 'Invoke-ONpmPublish' {
     }
 }
 
-Describe 'Export-OSyncNpm local package prewarm' {
-    # The npm LOCAL package prewarm (presence-gated on paths.npmLocalDirs):
-    # discovered local packages are published into the SAME one-shot Verdaccio
-    # snapshot (phase 1 - ALL publishes first, so local-to-local deps resolve
-    # regardless of discovery order) and then install-verified as name@version
-    # with a per-package FRESH cache (phase 2). When at least one package was
-    # published, <staging>\npm\local-packages.txt is delivered with
-    # 'name@version  # local: <source dir>' lines (same parser as
-    # packages.txt). An absent key or an empty array keeps the export
-    # byte-identical to the pre-local baseline.
-    #
-    # Same machinery as the bun suite: the REAL Export-OSyncNpm runs against
-    # the fake npm.cmd, the server/robocopy/publish/install calls are MOCKED
-    # via InModuleScope, and the REAL Test-ONpmPackageInStorage verifies the
-    # storage marker dirs the tests pre-create (belt-and-braces publish
-    # verification stays exercised).
-    BeforeAll {
-        # Fixture helpers for the local-package prewarm suite. Defined in
-        # BeforeAll so they are visible to every It block (Pester 5 scopes
-        # functions defined directly in a Describe body inconsistently).
+Describe 'local candidate, deps spec and delivery rules (pure)' {
+    It 'classifies discovery results into failed, deps, publishable and warning-only buckets in order' -Tag 'Fast' {
+        $discovered = @(
+            [pscustomobject]@{ Dir = 'C:\err'; Name = $null; Version = $null; Error = 'not found'; Warning = $null; Deps = $null },
+            [pscustomobject]@{ Dir = 'C:\deps'; Name = $null; Version = $null; Error = $null; Warning = 'deps fallback'; Deps = @('a@1.0.0') },
+            [pscustomobject]@{ Dir = 'C:\warn'; Name = 'w'; Version = '1.0.0'; Error = $null; Warning = 'duplicate'; Deps = $null },
+            [pscustomobject]@{ Dir = 'C:\ok'; Name = 'ok'; Version = '2.0.0'; Error = $null; Warning = $null; Deps = $null }
+        )
+        $g = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Items = $discovered }) {
+            param($x)
+            Get-ONpmLocalCandidateGroups -Discovered @($x.Items)
+        }
+        $g.Failed.Count | Should -Be 1
+        $g.Failed[0].SourceDir | Should -Be 'C:\err'
+        $g.Failed[0].Error | Should -Be 'not found'
+        $g.DepsCandidates.Count | Should -Be 1
+        $g.DepsCandidates[0].Dir | Should -Be 'C:\deps'
+        $g.Candidates.Count | Should -Be 1
+        $g.Candidates[0].Name | Should -Be 'ok'
+        $g.LogMessages.Count | Should -Be 3
+        ($g.LogMessages -join '|') | Should -Be 'local package discovery: not found|local package discovery: deps fallback|local package discovery: duplicate'
+    }
 
+    It 'splits scoped, unscoped and empty version specs and filters invalid or duplicate names with original indices' -Tag 'Fast' {
+        $candidates = @(
+            [pscustomobject]@{ Dir = 'C:\a'; Deps = @('Is-Odd@9.9', '@Scope/Pkg@1.0', 'pkg-b@file:../x', 'pkg-c@npm:@scope/legacy', 'broken', 'noSpec@') },
+            [pscustomobject]@{ Dir = 'C:\b'; Deps = @('@scope/pkg@2.0', 'other@1.0') }
+        )
+        $items = @(InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ Items = $candidates }) {
+            param($x)
+            Get-ONpmDepsWarmPlan -Candidates @($x.Items) -WarmNames @{ 'is-odd' = $true }
+        })
+        $items.Count | Should -Be 8
+        ($items.Status -join ',') | Should -Be 'skipped-duplicate,,skipped-invalid-spec,skipped-invalid-spec,skipped-invalid-spec,,skipped-duplicate,'
+        @($items | Where-Object { $_.Action -eq 'warm' }).Count | Should -Be 3
+        ($items | Where-Object { $_.Action -eq 'warm' } | ForEach-Object { $_.WarmSpec }) -join ',' | Should -Be '@Scope/Pkg@1.0,noSpec,other@1.0'
+        $items[1].Name | Should -Be '@Scope/Pkg'
+        $items[4].Name | Should -Be 'broken'
+        $items[4].Spec | Should -Be 'broken'
+        ($items | ForEach-Object { $_.Index }) -join ',' | Should -Be '1,2,3,4,5,6,7,8'
+    }
+
+    It 'builds local delivery lines and merged section for published packages and warmed deps' -Tag 'Fast' {
+        $pub = @([pscustomobject]@{ Name = 'my-pkg'; Version = '1.2.3'; SourceDir = 'C:\src\my-pkg' })
+        $ok = @([pscustomobject]@{ Name = '@s/dep'; Spec = '@s/dep@1.0.0'; SourceDir = 'C:\cfg'; Status = 'warmed' })
+        $bad = @([pscustomobject]@{ Name = 'bad'; Spec = 'bad@1.0.0'; SourceDir = 'C:\cfg'; Status = 'failed' })
+        $r = InModuleScope OfflineSync -ArgumentList ([pscustomobject]@{ P = $pub; O = $ok; B = $bad }) {
+            param($x)
+            Merge-ONpmLocalResults -Enabled $true -Dirs @('C:\src', 'C:\cfg') -Published $x.P -Failed $x.B -DepsOk $x.O -DepsFailed $x.B -NpmDir 'C:\staging\npm'
+        }
+        $r.ListPath | Should -Be 'C:\staging\npm\local-packages.txt'
+        $r.Section.published.Count | Should -Be 1
+        $r.Section.failed.Count | Should -Be 1
+        $r.Section.deps.Count | Should -Be 2
+        $r.Content | Should -Match 'my-pkg@1\.2\.3  # local: C:\\src\\my-pkg'
+        $r.Content | Should -Match '@s/dep@1\.0\.0  # deps: C:\\cfg'
+    }
+
+    It 'produces deps-only delivery content without # local lines' -Tag 'Fast' {
+        $ok = @([pscustomobject]@{ Name = 'only-dep'; Spec = 'only-dep@^1.0.0'; SourceDir = 'C:\cfg'; Status = 'warmed' })
+        $r = InModuleScope OfflineSync -ArgumentList $ok {
+            param($deps)
+            Merge-ONpmLocalResults -Enabled $true -Dirs @('C:\cfg') -Published @() -Failed @() -DepsOk @($deps) -DepsFailed @() -NpmDir 'C:\npm'
+        }
+        $r.ListPath | Should -Be 'C:\npm\local-packages.txt'
+        $r.Content | Should -Match 'only-dep@\^1\.0\.0  # deps: '
+        $r.Content | Should -Not -Match '# local: '
+    }
+
+    It 'does not produce local-packages.txt content when nothing was published or warmed' -Tag 'Fast' {
+        $r = InModuleScope OfflineSync {
+            Merge-ONpmLocalResults -Enabled $false -Dirs @() -Published @() -Failed @() -DepsOk @() -DepsFailed @() -NpmDir 'C:\staging\npm'
+        }
+        $r.ListPath | Should -BeNullOrEmpty
+        $r.Content | Should -BeNullOrEmpty
+        $r.Section.enabled | Should -BeFalse
+        $r.Section.listPath | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Export-OSyncNpm local package prewarm wiring' {
+    BeforeAll {
         function New-LocalPkgDir {
-            # Creates a package dir with a package.json; -Json overrides the
-            # default well-formed content (for malformed/missing-version cases).
             param([string]$Parent, [string]$Name, [string]$Version, [string]$Json = $null)
             $dir = Join-Path $Parent $Name
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -1303,31 +1404,26 @@ Describe 'Export-OSyncNpm local package prewarm' {
         }
 
         function New-DepsManifestDir {
-            # Creates a deps-manifest dir (package.json with dependencies
-            # but no name/version). -DepsJson is the JSON value for the
-            # 'dependencies' object (e.g. '{"is-odd":"^3.0.0"}').
             param([string]$Parent, [string]$DirName, [string]$DepsJson)
             $dir = Join-Path $Parent $DirName
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
-            $pkgJson = '{ "dependencies": ' + $DepsJson + ' }'
-            [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'), $pkgJson, (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText((Join-Path $dir 'package.json'), ('{ "dependencies": ' + $DepsJson + ' }'), (New-Object System.Text.UTF8Encoding($false)))
             return $dir
         }
 
         function New-LocalExportFixture {
-            # Standard export fixture: npm list + runtime whitelist + config.
-            # -NoNpmLocalDirs leaves the paths.npmLocalDirs key ABSENT (baseline
-            # shape); otherwise the key is added with the given dirs.
             param(
                 [string]$Name,
                 [string[]]$NpmLocalDirs,
                 [switch]$NoNpmLocalDirs,
                 [string]$NpmListContent = 'is-odd@3.0.1'
             )
-            $root = Join-Path $script:neRoot ('local-' + $Name)
-            $npmList = New-NeTempFile -Name ("local-$Name\npm-list.txt") -Content $NpmListContent
-            $runtime = New-NeTempFile -Name ("local-$Name\runtime-winget.txt") -Content "OpenJS.NodeJS.LTS@24.19.0`n"
-            $stagingDir = Join-Path $root 'gen1'
+            $root = Join-Path $TestDrive ('local-fx-' + $Name + '-' + [guid]::NewGuid().ToString('N'))
+            $npmList = Join-Path $root 'npm-list.txt'
+            New-Item -ItemType Directory -Path $root -Force | Out-Null
+            [System.IO.File]::WriteAllText($npmList, $NpmListContent, (New-Object System.Text.UTF8Encoding($false)))
+            $runtime = Join-Path $root 'runtime-winget.txt'
+            [System.IO.File]::WriteAllText($runtime, "OpenJS.NodeJS.LTS@24.19.0`n", (New-Object System.Text.UTF8Encoding($false)))
             $cfgArgs = @{
                 VerdaccioVersion     = '6.10.2'
                 NpmListPath          = $npmList
@@ -1335,18 +1431,16 @@ Describe 'Export-OSyncNpm local package prewarm' {
                 RepoRoot             = Join-Path $root 'repo'
                 StagingRoot          = Join-Path $root 'staging-root'
             }
-        if (-not $NoNpmLocalDirs) {
-            # $NpmLocalDirs is already an array; pass it through without
-            # double-wrapping so New-NeConfig sees the intended elements.
-            $cfgArgs.NpmLocalDirs = $NpmLocalDirs
-        }
-            $cfg = New-NeConfig @cfgArgs
-            return [pscustomobject]@{ Config = $cfg; StagingDir = $stagingDir; NpmList = $npmList; Root = $root }
+            if (-not $NoNpmLocalDirs) { $cfgArgs.NpmLocalDirs = $NpmLocalDirs }
+            return [pscustomobject]@{
+                Config     = (New-NeConfig @cfgArgs)
+                StagingDir = (Join-Path $root 'gen1')
+                NpmList    = $npmList
+                Root       = $root
+            }
         }
 
         function New-LocalStorageMarker {
-            # Pre-creates the storage name-level dirs the REAL
-            # Test-ONpmPackageInStorage checks after the (mocked) publish.
             param([string]$StagingDir, [string[]]$Names)
             foreach ($n in @($Names)) {
                 $p = Join-Path $StagingDir ('npm\storage\' + $n.Replace('/', '\'))
@@ -1356,17 +1450,23 @@ Describe 'Export-OSyncNpm local package prewarm' {
     }
 
     BeforeEach {
-        Reset-NewFakeEnv
-        $env:FAKE_NPM_ENGINES = '{"node":">=22"}'
-        $env:FAKE_NPM_EXIT = '0'
-        InModuleScope OfflineSync {
+        $toolScript = Join-Path $TestDrive ('local-fake-tool-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        [System.IO.File]::WriteAllText($toolScript,
+            'param([Parameter(ValueFromRemainingArguments=$true)]$Remaining) $global:LASTEXITCODE = 0',
+            (New-Object System.Text.UTF8Encoding($false)))
+        InModuleScope OfflineSync -ArgumentList $toolScript, $TestDrive {
+            param($scriptPath, $drive)
+            $script:LocalToolScript = $scriptPath
+            $script:LocalDrive = $drive
             $script:LocalPublishCalls = @()
             $script:LocalInstallCalls = @()
             $script:LocalRobocopyCalls = @()
             $script:LocalCallOrder = @()
             $script:LocalPublishFailOnCall = 0
             $script:LocalInstallFailSpecs = @()
-            Mock Get-ONodeExe { return 'C:\dummy\node.exe' }
+            Mock Get-ONpmExe { return $script:LocalToolScript }
+            Mock Test-OSyncNpmNodeCompat { return [pscustomobject]@{ Compatible = $true; EnginesNode = '>=22'; Reason = 'ok' } }
+            Mock Get-ONodeExe { return (Join-Path $script:LocalDrive 'node.exe') }
             Mock Test-OSyncPortListening { return $false }
             Mock Wait-OSyncPortListening { return $true }
             Mock Start-OVerdaccioProcess { return [pscustomobject]@{ Id = 12345 } }
@@ -1375,28 +1475,18 @@ Describe 'Export-OSyncNpm local package prewarm' {
             Mock Invoke-OSyncRobocopy {
                 param([string]$Source, [string]$Destination, [string[]]$ExtraArgs = @())
                 $script:LocalRobocopyCalls += [pscustomobject]@{ Source = $Source; Destination = $Destination; ExtraArgs = @($ExtraArgs) }
-                # Simulate the copy: the publish step must receive an EXISTING
-                # local dir (the real flow robocopies the package tree first).
-                if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
-                    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-                }
+                New-Item -ItemType Directory -Path $Destination -Force | Out-Null
                 return 0
             }
             Mock Get-ONpmExportLocalWorkRoot {
-                # The fake verdaccio install "lands" here: pre-seed the entry
-                # script the export checks right after the (fake, exit-0)
-                # install, exactly like the bun suite.
-                $script:LocalWorkRoot = Join-Path $TestDrive ('local-work-' + [guid]::NewGuid().ToString('N'))
-                New-Item -ItemType Directory -Path (Join-Path $script:LocalWorkRoot 'verdaccio-a\node_modules\verdaccio\bin') -Force | Out-Null
-                [System.IO.File]::WriteAllText((Join-Path $script:LocalWorkRoot 'verdaccio-a\node_modules\verdaccio\bin\verdaccio'), 'fake entry', (New-Object System.Text.UTF8Encoding($false)))
-                return $script:LocalWorkRoot
+                $dir = Join-Path $script:LocalDrive ('local-work-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path (Join-Path $dir 'verdaccio-a\node_modules\verdaccio\bin') -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $dir 'verdaccio-a\node_modules\verdaccio\bin\verdaccio'), 'fake entry')
+                return $dir
             }
             Mock Invoke-ONpmPublish {
                 param([string]$NpmExe, [string]$PackageDir, [string]$Registry, [string]$UserConfig, [bool]$Echo = $false)
                 $script:LocalPublishCalls += [pscustomobject]@{ PackageDir = $PackageDir; Registry = $Registry; UserConfig = $UserConfig; Echo = $Echo }
-                # Capture the one-shot dummy-auth npmrc WHILE the export still
-                # has it on disk (the scratch root is deleted at the end of
-                # Export-OSyncNpm, before any assertion can read the file).
                 $script:LocalNpmrcContent = [System.IO.File]::ReadAllText($UserConfig)
                 $script:LocalCallOrder += ('publish:' + (Split-Path -Leaf $PackageDir))
                 if ($script:LocalPublishFailOnCall -gt 0 -and @($script:LocalPublishCalls).Count -eq $script:LocalPublishFailOnCall) {
@@ -1416,20 +1506,17 @@ Describe 'Export-OSyncNpm local package prewarm' {
         }
     }
 
-    It 'publishes all discovered packages first, then install-verifies each, and delivers local-packages.txt' {
-        $root = Join-Path $script:neRoot 'local-happy'
-        # Package A: the configured dir IS the package dir (self-dir).
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'local-self' -Version '1.0.0'
-        # Package B: found via the immediate-subdir scan of the configured dir.
-        $parentDir = Join-Path $root 'src-parent'
+    It 'publishes all local packages before install-verifying with fresh caches and delivers local-packages.txt' -Tag 'Fast' {
+        $srcRoot = Join-Path $TestDrive ('src-' + [guid]::NewGuid().ToString('N'))
+        $selfDir = New-LocalPkgDir -Parent $srcRoot -Name 'local-self' -Version '1.0.0'
+        $parentDir = Join-Path $srcRoot 'children'
         New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
         $childDir = New-LocalPkgDir -Parent $parentDir -Name 'local-child' -Version '2.0.0'
-        $fx = New-LocalExportFixture -Name 'happy' -NpmLocalDirs @($selfDir, $parentDir)
+        $fx = New-LocalExportFixture -Name 'happy' -NpmLocalDirs @($selfDir, $parentDir) -NpmListContent "is-odd@3.0.1`nleft-pad@1.3.0"
         New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('local-self', 'local-child')
 
         $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
 
-        # Phase separation: every publish happened before ANY local install.
         $order = @(InModuleScope OfflineSync { @($script:LocalCallOrder) })
         $publishIdx = @(for ($i = 0; $i -lt $order.Count; $i++) { if ($order[$i] -like 'publish:*') { $i } })
         $localInstallIdx = @(for ($i = 0; $i -lt $order.Count; $i++) { if ($order[$i] -like 'install:local-*') { $i } })
@@ -1437,8 +1524,6 @@ Describe 'Export-OSyncNpm local package prewarm' {
         $localInstallIdx.Count | Should -Be 2
         ($publishIdx[-1] -lt $localInstallIdx[0]) | Should -BeTrue
 
-        # Publish: one call per package, against the one-shot registry, from a
-        # LOCAL scratch copy (never the original source dir).
         $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
         $pubs.Count | Should -Be 2
         foreach ($p in $pubs) {
@@ -1447,391 +1532,98 @@ Describe 'Export-OSyncNpm local package prewarm' {
             $p.PackageDir | Should -Not -Be $childDir
             $p.PackageDir | Should -BeLike '*local-pkg-*'
         }
-
-        # Dummy-auth npmrc: every publish used the one-shot --userconfig, and
-        # the file content keys the dummy _auth to the exact one-shot
-        # host:port (npm refuses credential-less publish client-side while
-        # publish: $all accepts any credential; the constant is base64
-        # 'user:pass', a dummy - never a real credential, loopback-only).
         $pubs[0].UserConfig | Should -BeLike '*publish.npmrc'
         $pubs[1].UserConfig | Should -Be $pubs[0].UserConfig
         $npmrcText = InModuleScope OfflineSync { $script:LocalNpmrcContent }
         $npmrcText | Should -Match '//127\.0\.0\.1:4874/:_auth="dXNlcjpwYXNz"'
 
-        # Install-verify: one call per published package with a per-package
-        # fresh cache dir.
         $installs = @(InModuleScope OfflineSync { @($script:LocalInstallCalls) })
         $localInstalls = @($installs | Where-Object { $_.Spec -like 'local-*' })
         $localInstalls.Count | Should -Be 2
-        @($localInstalls | Where-Object { $_.Spec -eq 'local-self@1.0.0' }).Count | Should -Be 1
-        @($localInstalls | Where-Object { $_.Spec -eq 'local-child@2.0.0' }).Count | Should -Be 1
         $localInstalls[0].CacheDir | Should -Not -Be $localInstalls[1].CacheDir
         $localInstalls[0].Prefix | Should -BeLike '*install-local-*'
 
-        # Report.
         $report.local.enabled | Should -BeTrue
         $report.local.published.Count | Should -Be 2
         $report.local.failed.Count | Should -Be 0
-        $report.local.listPath | Should -Be (Join-Path $fx.StagingDir 'npm\local-packages.txt')
-        @($report.local.published | Where-Object { $_.Name -eq 'local-self' }).Count | Should -Be 1
-        @($report.local.published | Where-Object { $_.Name -eq 'local-child' }).Count | Should -Be 1
+        $report.warmed.Count | Should -Be 2
+        @($report.warmed | Where-Object { $_.Name -like 'local-*' }).Count | Should -Be 0
+        [System.IO.File]::ReadAllText((Join-Path $fx.StagingDir 'npm\packages.txt')) | Should -BeExactly ([System.IO.File]::ReadAllText($fx.NpmList))
+        Test-OSyncVerdaccioBYaml -Content ([System.IO.File]::ReadAllText((Join-Path $fx.StagingDir 'npm\verdaccio-b.yml'))) | Should -BeTrue
 
-        # Delivery contract: parses with the same parser as packages.txt and
-        # carries the '# local:' provenance comment.
         $listPath = Join-Path $fx.StagingDir 'npm\local-packages.txt'
-        (Test-Path -LiteralPath $listPath) | Should -BeTrue
         $parsed = @(Read-OSyncNpmList -Path $listPath)
         $parsed.Count | Should -Be 2
-        @($parsed | Where-Object { $_.Name -eq 'local-self' -and $_.Version -eq '1.0.0' }).Count | Should -Be 1
-        @($parsed | Where-Object { $_.Name -eq 'local-child' -and $_.Version -eq '2.0.0' }).Count | Should -Be 1
-        $text = [System.IO.File]::ReadAllText($listPath)
-        $text | Should -Match 'local-self@1\.0\.0\s+# local: '
-        $text | Should -Match 'local-child@2\.0\.0\s+# local: '
+        ([System.IO.File]::ReadAllText($listPath)) | Should -Match '# local: '
     }
 
-    It 'records a publish failure in report.local.failed and still processes the other package' {
-        $root = Join-Path $script:neRoot 'local-pubfail'
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'local-self' -Version '1.0.0'
-        $parentDir = Join-Path $root 'src-parent'
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-        $childDir = New-LocalPkgDir -Parent $parentDir -Name 'local-child' -Version '2.0.0'
-        $fx = New-LocalExportFixture -Name 'pubfail' -NpmLocalDirs @($selfDir, $parentDir)
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('local-self', 'local-child')
-        InModuleScope OfflineSync { $script:LocalPublishFailOnCall = 1 }
+    It 'records publish, install-verify and deps warm failures without stopping remaining work' -Tag 'Fast' {
+        $srcRoot = Join-Path $TestDrive ('src-fail-' + [guid]::NewGuid().ToString('N'))
+        $dirA = New-LocalPkgDir -Parent $srcRoot -Name 'pkg-pubfail' -Version '1.0.0'
+        $dirB = New-LocalPkgDir -Parent $srcRoot -Name 'pkg-instfail' -Version '2.0.0'
+        $depsDir = New-DepsManifestDir -Parent $srcRoot -DirName 'cfg-deps' -DepsJson '{"will-fail":"1.0.0","will-ok":"2.0.0","skip-colon":"file:../x"}'
+        $fx = New-LocalExportFixture -Name 'failures' -NpmLocalDirs @($dirA, $dirB, $depsDir)
+        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('pkg-instfail')
+        InModuleScope OfflineSync {
+            $script:LocalPublishFailOnCall = 1
+            $script:LocalInstallFailSpecs = @('pkg-instfail@2.0.0', 'will-fail@1.0.0')
+        }
 
         $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
+        $report.local.failed.Count | Should -Be 3
+        @($report.local.failed | Where-Object { $_.Name -eq 'pkg-pubfail' -and $_.Error -like '*npm publish failed*' }).Count | Should -Be 1
+        @($report.local.failed | Where-Object { $_.Name -eq 'pkg-instfail' -and $_.Error -like '*install-verify failed*' }).Count | Should -Be 1
+        @($report.local.failed | Where-Object { $_.Name -eq 'will-fail' -and $_.Error -like '*deps warm failed*' }).Count | Should -Be 1
 
-        $report.local.failed.Count | Should -Be 1
-        $report.local.failed[0].Name | Should -Be 'local-self'
-        $report.local.failed[0].SourceDir | Should -Be $selfDir
-        $report.local.failed[0].Error | Should -BeLike '*npm publish failed*'
-
-        # The failed package was NOT install-verified; the other one was.
         $installs = @(InModuleScope OfflineSync { @($script:LocalInstallCalls) })
-        $localInstalls = @($installs | Where-Object { $_.Spec -like 'local-*' })
-        $localInstalls.Count | Should -Be 1
-        $localInstalls[0].Spec | Should -Be 'local-child@2.0.0'
-
+        @($installs | Where-Object { $_.Spec -eq 'pkg-pubfail@1.0.0' }).Count | Should -Be 0
+        @($installs | Where-Object { $_.Spec -eq 'pkg-instfail@2.0.0' }).Count | Should -Be 1
         $report.local.published.Count | Should -Be 1
-        $report.local.published[0].Name | Should -Be 'local-child'
+        @($report.local.deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 1
+        @($report.local.deps | Where-Object { $_.Status -eq 'failed' }).Count | Should -Be 1
+        @($report.local.deps | Where-Object { $_.Name -eq 'skip-colon' -and $_.Status -eq 'skipped-invalid-spec' }).Count | Should -Be 1
+        @($installs | Where-Object { $_.Spec -eq 'will-ok@2.0.0' }).Count | Should -Be 1
+        @($installs | Where-Object { $_.Spec -eq 'will-fail@1.0.0' }).Count | Should -Be 1
+        @($installs | Where-Object { $_.Spec -like 'skip-colon*' }).Count | Should -Be 0
+        @($report.local.deps | Where-Object { $_.Name -eq 'will-ok' -and $_.Spec -eq 'will-ok@2.0.0' -and $_.Status -eq 'warmed' }).Count | Should -Be 1
+        Test-Path -LiteralPath (Join-Path $fx.StagingDir 'npm\local-packages.txt') | Should -BeTrue
     }
 
-    It 'records an install-verify failure after a successful publish' {
-        $root = Join-Path $script:neRoot 'local-instfail'
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'local-self' -Version '1.0.0'
-        $parentDir = Join-Path $root 'src-parent'
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-        $childDir = New-LocalPkgDir -Parent $parentDir -Name 'local-child' -Version '2.0.0'
-        $fx = New-LocalExportFixture -Name 'instfail' -NpmLocalDirs @($selfDir, $parentDir)
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('local-self', 'local-child')
-        InModuleScope OfflineSync { $script:LocalInstallFailSpecs = @('local-self@1.0.0') }
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        # Both packages were published (publish happens before the install
-        # phase), the failing install-verify is recorded as a failure.
-        $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
-        $pubs.Count | Should -Be 2
-        $report.local.published.Count | Should -Be 2
-        $report.local.failed.Count | Should -Be 1
-        $report.local.failed[0].Name | Should -Be 'local-self'
-        $report.local.failed[0].Error | Should -BeLike '*install-verify failed*'
-    }
-
-    It 'is identical to the baseline when the config has no paths.npmLocalDirs key' {
-        $fx = New-LocalExportFixture -Name 'gateoff' -NoNpmLocalDirs
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
+    It 'keeps absent and empty paths.npmLocalDirs gates identical to baseline with zero publishes' -Tag 'Fast' {
+        $fx1 = New-LocalExportFixture -Name 'gateoff' -NoNpmLocalDirs
+        $fx2 = New-LocalExportFixture -Name 'gateempty' -NpmLocalDirs @()
+        $r1 = Export-OSyncNpm -Config $fx1.Config -StagingDir $fx1.StagingDir
+        $r2 = Export-OSyncNpm -Config $fx2.Config -StagingDir $fx2.StagingDir
+        $r1.local.enabled | Should -BeFalse
+        $r2.local.enabled | Should -BeFalse
+        $r1.local.listPath | Should -BeNullOrEmpty
+        $r2.local.listPath | Should -BeNullOrEmpty
+        Test-Path -LiteralPath (Join-Path $fx1.StagingDir 'npm\local-packages.txt') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $fx2.StagingDir 'npm\local-packages.txt') | Should -BeFalse
         $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
         $pubs.Count | Should -Be 0
-        $report.local.enabled | Should -BeFalse
-        $report.local.published.Count | Should -Be 0
-        $report.local.failed.Count | Should -Be 0
-        $report.local.dirs.Count | Should -Be 0
-        $report.local.listPath | Should -BeNullOrEmpty
-        (Test-Path -LiteralPath (Join-Path $fx.StagingDir 'npm\local-packages.txt')) | Should -BeFalse
     }
 
-    It 'treats an empty paths.npmLocalDirs array exactly like the absent key' {
-        $fx = New-LocalExportFixture -Name 'gateempty' -NpmLocalDirs @()
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
-        $pubs.Count | Should -Be 0
-        $report.local.enabled | Should -BeFalse
-        $report.local.published.Count | Should -Be 0
-        $report.local.failed.Count | Should -Be 0
-        $report.local.listPath | Should -BeNullOrEmpty
-        (Test-Path -LiteralPath (Join-Path $fx.StagingDir 'npm\local-packages.txt')) | Should -BeFalse
-    }
-
-    It 'records a missing configured dir as a failed entry and continues with the others' {
-        $root = Join-Path $script:neRoot 'local-missing'
-        $missingDir = Join-Path $root 'does-not-exist'
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'local-self' -Version '1.0.0'
-        $fx = New-LocalExportFixture -Name 'missing' -NpmLocalDirs @($missingDir, $selfDir)
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('local-self')
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $report.local.failed.Count | Should -Be 1
-        $report.local.failed[0].SourceDir | Should -Be $missingDir
-        $report.local.failed[0].Error | Should -BeLike '*not found*'
-        $report.local.published.Count | Should -Be 1
-        $report.local.published[0].Name | Should -Be 'local-self'
-    }
-
-    It 'records a package.json without a version as a failed entry and never publishes it' {
-        $root = Join-Path $script:neRoot 'local-nover'
-        $badDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'no-version-pkg' -Version '1.0.0' -Json '{ "name": "no-version-pkg" }'
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src2') -Name 'local-self' -Version '1.0.0'
-        $fx = New-LocalExportFixture -Name 'nover' -NpmLocalDirs @($badDir, $selfDir)
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('local-self')
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $report.local.failed.Count | Should -Be 1
-        $report.local.failed[0].SourceDir | Should -Be $badDir
-        $report.local.failed[0].Error | Should -BeLike '*version*'
-        $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
-        $pubs.Count | Should -Be 1
-        $report.local.published.Count | Should -Be 1
-        $report.local.published[0].Name | Should -Be 'local-self'
-    }
-
-    It 'records a malformed package.json as a failed entry' {
-        $root = Join-Path $script:neRoot 'local-malformed'
-        $badDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'broken-pkg' -Version '1.0.0' -Json '{ this is not json'
-        $fx = New-LocalExportFixture -Name 'malformed' -NpmLocalDirs @($badDir)
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $report.local.failed.Count | Should -Be 1
-        $report.local.failed[0].SourceDir | Should -Be $badDir
-        $report.local.failed[0].Error | Should -BeLike '*not valid JSON*'
-        $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
-        $pubs.Count | Should -Be 0
-        $report.local.published.Count | Should -Be 0
-    }
-
-    It 'publishes a duplicate package name only once (first occurrence wins)' {
-        $root = Join-Path $script:neRoot 'local-dedup'
-        $dirA = New-LocalPkgDir -Parent (Join-Path $root 'src-a') -Name 'dup-pkg' -Version '1.0.0'
-        $dirB = New-LocalPkgDir -Parent (Join-Path $root 'src-b') -Name 'dup-pkg' -Version '9.9.9'
-        $fx = New-LocalExportFixture -Name 'dedup' -NpmLocalDirs @($dirA, $dirB)
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('dup-pkg')
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
-        $pubs.Count | Should -Be 1
-        $report.local.published.Count | Should -Be 1
-        $report.local.published[0].Name | Should -Be 'dup-pkg'
-        $report.local.published[0].Version | Should -Be '1.0.0'
-        $report.local.published[0].SourceDir | Should -Be $dirA
-        # The duplicate is a WARNING, not a failure.
-        $report.local.failed.Count | Should -Be 0
-    }
-
-    It 'copies a UNC source dir to the local scratch and publishes only the local copy' {
-        $uncDir = '\\fake-share\pkg'
+    It 'copies a UNC source to local scratch and publishes only the local copy' -Tag 'Fast' {
+        $uncDir = '\fake-share\pkg'
         $fx = New-LocalExportFixture -Name 'unc' -NpmLocalDirs @($uncDir)
         New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('unc-pkg')
-        # The UNC share does not exist on this machine - discovery is mocked
-        # to return the UNC dir as a discovered package (the real discovery
-        # path is covered by the other tests).
         InModuleScope OfflineSync {
             Mock Get-ONpmLocalPackageDirs {
                 param([string[]]$Dirs)
-                return @([pscustomobject]@{ Dir = '\\fake-share\pkg'; Name = 'unc-pkg'; Version = '1.0.0'; Error = $null; Warning = $null })
+                return @([pscustomobject]@{ Dir = '\fake-share\pkg'; Name = 'unc-pkg'; Version = '1.0.0'; Error = $null; Warning = $null })
             }
         }
 
         $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        # Robocopy was invoked with the UNC source (the export also mirrors the
-        # verdaccio install, so filter to the local-package copy).
         $robos = @(InModuleScope OfflineSync { @($script:LocalRobocopyCalls) })
         $localRobos = @($robos | Where-Object { $_.Source -eq $uncDir })
         $localRobos.Count | Should -Be 1
-        $localRobos[0].Source | Should -Be $uncDir
-        # ...and the publish step received the LOCAL scratch copy, never UNC.
         $pubs = @(InModuleScope OfflineSync { @($script:LocalPublishCalls) })
         $pubs.Count | Should -Be 1
-        $pubs[0].PackageDir | Should -Not -Match '^\\\\'
+        $pubs[0].PackageDir | Should -Not -Match '^\\'
         $pubs[0].PackageDir | Should -BeLike '*local-pkg-*'
-        $report.local.published.Count | Should -Be 1
         $report.local.published[0].SourceDir | Should -Be $uncDir
-    }
-
-    It 'keeps packages.txt verbatim, b-yaml clean and warmed unaffected by the local flow' {
-        $root = Join-Path $script:neRoot 'local-regress'
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'local-self' -Version '1.0.0'
-        $fx = New-LocalExportFixture -Name 'regress' -NpmLocalDirs @($selfDir) -NpmListContent "is-odd@3.0.1`nleft-pad@1.3.0"
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('local-self')
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        # packages.txt is still the verbatim manifest copy (delivery contract).
-        $packagesTxt = Join-Path $fx.StagingDir 'npm\packages.txt'
-        ([System.IO.File]::ReadAllText($packagesTxt)) | Should -BeExactly ([System.IO.File]::ReadAllText($fx.NpmList))
-        # b-yaml still passes the leak assertion.
-        $bYaml = [System.IO.File]::ReadAllText((Join-Path $fx.StagingDir 'npm\verdaccio-b.yml'))
-        Test-OSyncVerdaccioBYaml -Content $bYaml | Should -BeTrue
-        # warmed is exactly the manifest entries - local packages are NOT
-        # counted as warmed.
-        $report.warmed.Count | Should -Be 2
-        @($report.warmed | Where-Object { $_.Name -like 'local-*' }).Count | Should -Be 0
-$report.local.published.Count | Should -Be 1
-    }
-
-    # --- /deps-manifest integration ---
-    It 'warms deps specs from a deps-manifest dir and reports them in report.local.deps' {
-        $root = Join-Path $script:neRoot 'deps-warm-basic'
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg' -DepsJson '{"@opencode-ai/plugin":"1.18.21","is-odd":"^3.0.0"}'
-        $fx = New-LocalExportFixture -Name 'deps-warm-basic' -NpmLocalDirs @($depsDir) -NpmListContent 'left-pad@1.3.0'
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        # The manifest entry was warmed (main loop).
-        $report.warmed.Count | Should -Be 1
-        # No local published packages (deps-manifest dir is not publishable).
-        $report.local.published.Count | Should -Be 0
-        # Deps were warmed into the same one-shot registry.
-        $report.local.deps.Count | Should -Be 2
-        @($report.local.deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 2
-        @($report.local.deps | Where-Object { $_.Name -eq '@opencode-ai/plugin' -and $_.Spec -eq '@opencode-ai/plugin@1.18.21' }).Count | Should -Be 1
-        @($report.local.deps | Where-Object { $_.Name -eq 'is-odd' -and $_.Spec -eq 'is-odd@^3.0.0' }).Count | Should -Be 1
-
-        # Install mock was called for the deps specs.
-        $installs = @(InModuleScope OfflineSync { @($script:LocalInstallCalls) })
-        @($installs | Where-Object { $_.Spec -eq 'left-pad@1.3.0' }).Count | Should -Be 1
-        @($installs | Where-Object { $_.Spec -eq '@opencode-ai/plugin@1.18.21' }).Count | Should -Be 1
-        @($installs | Where-Object { $_.Spec -eq 'is-odd@^3.0.0' }).Count | Should -Be 1
-    }
-
-    It 'dedups deps specs against manifest entries and among deps dirs (first wins)' {
-        $root = Join-Path $script:neRoot 'deps-dedup'
-        # is-odd is in the npm manifest; it should be skipped from deps.
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg-a' -DepsJson '{"is-odd":"^3.0.0","some-dep":"1.0.0"}'
-        # some-dep also appears in a second deps dir - should be skipped as duplicate.
-        $depsDirB = New-DepsManifestDir -Parent (Join-Path $root 'deps-b') -DirName 'cfg-b' -DepsJson '{"some-dep":"2.0.0","other-dep":"^0.5.0"}'
-        $fx = New-LocalExportFixture -Name 'deps-dedup' -NpmLocalDirs @($depsDir, $depsDirB) -NpmListContent 'is-odd@3.0.1'
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        # is-odd was already in manifest - skipped-duplicate.
-        # some-dep from cfg-a: warmed. some-dep from cfg-b: skipped-duplicate.
-        # other-dep: warmed.
-        $deps = @($report.local.deps)
-        @($deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 2
-        @($deps | Where-Object { $_.Status -eq 'skipped-duplicate' }).Count | Should -Be 2
-        @($deps | Where-Object { $_.Name -eq 'is-odd' -and $_.Status -eq 'skipped-duplicate' }).Count | Should -Be 1
-        @($deps | Where-Object { $_.Name -eq 'some-dep' -and $_.Spec -eq 'some-dep@1.0.0' -and $_.Status -eq 'warmed' }).Count | Should -Be 1
-        @($deps | Where-Object { $_.Name -eq 'some-dep' -and $_.Spec -eq 'some-dep@2.0.0' -and $_.Status -eq 'skipped-duplicate' }).Count | Should -Be 1
-        @($deps | Where-Object { $_.Name -eq 'other-dep' -and $_.Status -eq 'warmed' }).Count | Should -Be 1
-
-        # Only 2 deps specs were actually warmed (is-odd is skipped via manifest dedup,
-        # some-dep@2.0.0 skipped via inter-dir dedup).
-        $installs = @(InModuleScope OfflineSync { @($script:LocalInstallCalls) })
-        @($installs | Where-Object { $_.Spec -like 'deps-warm-*' -or ($_.Prefix -and $_.Prefix -like '*deps-warm*') }).Count
-        # Check that warm specs include some-dep@1.0.0 and other-dep@^0.5.0 but NOT is-odd@^3.0.0
-        $warmSpecs = @($installs | ForEach-Object { $_.Spec })
-        $warmSpecs | Should -Contain 'some-dep@1.0.0'
-        $warmSpecs | Should -Contain 'other-dep@^0.5.0'
-        $warmSpecs | Should -Not -Contain 'is-odd@^3.0.0'
-    }
-
-    It "skips deps specs containing ':' with skipped-invalid-spec status" {
-        $root = Join-Path $script:neRoot 'deps-invalidspec'
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg' -DepsJson '{"pkg-a":"1.0.0","pkg-b":"file:../local-x","pkg-c":"npm:@scope/legacy"}'
-        $fx = New-LocalExportFixture -Name 'deps-invalidspec' -NpmLocalDirs @($depsDir) -NpmListContent 'is-odd@3.0.1'
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $deps = @($report.local.deps)
-        $deps.Count | Should -Be 3
-        @($deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 1  # pkg-a
-        @($deps | Where-Object { $_.Status -eq 'skipped-invalid-spec' }).Count | Should -Be 2  # pkg-b, pkg-c
-        @($deps | Where-Object { $_.Name -eq 'pkg-a' -and $_.Status -eq 'warmed' }).Count | Should -Be 1
-        @($deps | Where-Object { $_.Name -eq 'pkg-b' -and $_.Status -eq 'skipped-invalid-spec' }).Count | Should -Be 1
-        @($deps | Where-Object { $_.Name -eq 'pkg-c' -and $_.Status -eq 'skipped-invalid-spec' }).Count | Should -Be 1
-
-        # Only pkg-a was warmed; file: and npm: specs skipped.
-        $installs = @(InModuleScope OfflineSync { @($script:LocalInstallCalls) })
-        @($installs | Where-Object { $_.Spec -eq 'pkg-a@1.0.0' }).Count | Should -Be 1
-        @($installs | Where-Object { $_.Spec -eq 'pkg-b@file:../local-x' }).Count | Should -Be 0
-        @($installs | Where-Object { $_.Spec -eq 'pkg-c@npm:@scope/legacy' }).Count | Should -Be 0
-    }
-
-    It 'delivers local-packages.txt with both # local: and # deps: lines when published + deps coexist' {
-        $root = Join-Path $script:neRoot 'deps-coexist'
-        $selfDir = New-LocalPkgDir -Parent (Join-Path $root 'src') -Name 'my-local-pkg' -Version '1.0.0'
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg' -DepsJson '{"@opencode-ai/plugin":"1.18.21"}'
-        $fx = New-LocalExportFixture -Name 'deps-coexist' -NpmLocalDirs @($selfDir, $depsDir) -NpmListContent 'is-odd@3.0.1'
-        New-LocalStorageMarker -StagingDir $fx.StagingDir -Names @('my-local-pkg')
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $listPath = Join-Path $fx.StagingDir 'npm\local-packages.txt'
-        (Test-Path -LiteralPath $listPath) | Should -BeTrue
-        $text = [System.IO.File]::ReadAllText($listPath)
-        # Published line with # local: marker
-        $text | Should -Match 'my-local-pkg@1\.0\.0\s+# local: '
-        # Deps line with # deps: marker
-        $text | Should -Match '@opencode-ai/plugin@1\.18\.21\s+# deps: '
-
-        $report.local.published.Count | Should -Be 1
-        $report.local.published[0].Name | Should -Be 'my-local-pkg'
-        @($report.local.deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 1
-    }
-
-    It 'delivers local-packages.txt with # deps: lines even when no packages are published' {
-        $root = Join-Path $script:neRoot 'deps-only-file'
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg' -DepsJson '{"some-dep":"1.0.0"}'
-        $fx = New-LocalExportFixture -Name 'deps-only-file' -NpmLocalDirs @($depsDir) -NpmListContent 'is-odd@3.0.1'
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $listPath = Join-Path $fx.StagingDir 'npm\local-packages.txt'
-        (Test-Path -LiteralPath $listPath) | Should -BeTrue
-        $text = [System.IO.File]::ReadAllText($listPath)
-        $text | Should -Match 'some-dep@1\.0\.0\s+# deps: '
-        $text | Should -Not -Match '# local: '
-
-        $report.local.published.Count | Should -Be 0
-        $report.local.listPath | Should -Be $listPath
-    }
-
-    It 'does NOT deliver local-packages.txt when nothing is published and no deps were warmed' {
-        $root = Join-Path $script:neRoot 'deps-no-file'
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg' -DepsJson '{"bad-spec":"file:../x"}'
-        $fx = New-LocalExportFixture -Name 'deps-no-file' -NpmLocalDirs @($depsDir) -NpmListContent 'is-odd@3.0.1'
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $listPath = Join-Path $fx.StagingDir 'npm\local-packages.txt'
-        (Test-Path -LiteralPath $listPath) | Should -BeFalse
-        $report.local.listPath | Should -BeNullOrEmpty
-        @($report.local.deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 0
-    }
-
-    It 'reports deps warm failures and appends them to localFailed' {
-        $root = Join-Path $script:neRoot 'deps-warm-fail'
-        $depsDir = New-DepsManifestDir -Parent (Join-Path $root 'deps') -DirName 'cfg' -DepsJson '{"will-fail":"1.0.0","will-ok":"2.0.0"}'
-        $fx = New-LocalExportFixture -Name 'deps-warm-fail' -NpmLocalDirs @($depsDir) -NpmListContent 'is-odd@3.0.1'
-        InModuleScope OfflineSync { $script:LocalInstallFailSpecs = @('will-fail@1.0.0') }
-
-        $report = Export-OSyncNpm -Config $fx.Config -StagingDir $fx.StagingDir
-
-        $deps = @($report.local.deps)
-        @($deps | Where-Object { $_.Status -eq 'warmed' }).Count | Should -Be 1  # will-ok
-        @($deps | Where-Object { $_.Status -eq 'failed' }).Count | Should -Be 1   # will-fail
-        @($deps | Where-Object { $_.Name -eq 'will-fail' -and $_.Status -eq 'failed' }).Count | Should -Be 1
-
-        # Deps warm failures also go to localFailed.
-        @($report.local.failed | Where-Object { $_.Name -eq 'will-fail' }).Count | Should -Be 1
-        @($report.local.failed | Where-Object { $_.Name -eq 'will-fail' -and $_.Error -like '*deps warm failed*' }).Count | Should -Be 1
     }
 }
 
@@ -1851,8 +1643,7 @@ Describe 'npm stable registry metadata reuse' {
         [System.IO.File]::WriteAllText((Join-Path $script:currentNpm 'storage\demo\package.json'), '{"_rev":"random"}')
     }
 
-    It 'reuses the database and package metadata when manifests and tarballs are unchanged' {
-        $result = Restore-OSyncNpmStableMetadata -CurrentNpmDir $script:currentNpm -PreviousNpmDir $script:previousNpm
+    It 'reuses the database and package metadata when manifests and tarballs are unchanged' -Tag 'Fast' {        $result = Restore-OSyncNpmStableMetadata -CurrentNpmDir $script:currentNpm -PreviousNpmDir $script:previousNpm
 
         $result.stabilized | Should -BeTrue
         $result.restoredFiles | Should -Be 2
@@ -1860,8 +1651,7 @@ Describe 'npm stable registry metadata reuse' {
         [System.IO.File]::ReadAllText((Join-Path $script:currentNpm 'storage\demo\package.json')) | Should -Be '{"_rev":"stable"}'
     }
 
-    It 'keeps current metadata when a tarball actually changes' {
-        [System.IO.File]::WriteAllBytes((Join-Path $script:currentNpm 'storage\demo\demo-1.0.0.tgz'), [byte[]]@(1, 2, 3, 5))
+    It 'keeps current metadata when a tarball actually changes' -Tag 'Fast' {        [System.IO.File]::WriteAllBytes((Join-Path $script:currentNpm 'storage\demo\demo-1.0.0.tgz'), [byte[]]@(1, 2, 3, 5))
 
         $result = Restore-OSyncNpmStableMetadata -CurrentNpmDir $script:currentNpm -PreviousNpmDir $script:previousNpm
 

@@ -1,4 +1,4 @@
-﻿# ManifestParse.Tests.ps1
+# ManifestParse.Tests.ps1
 #
 # Pester 5 tests for src\lib\ManifestParse.ps1.
 #
@@ -15,7 +15,7 @@ BeforeAll {
 }
 
 Describe 'Read-OSyncWingetList' {
-    It 'parses legacy entries into Id/Version/Scope/Line fields' {
+    It 'parses legacy entries into Id/Version/Scope/Line fields' -Tag Fast {
         $result = @(Read-OSyncWingetList -Path (Join-Path $fixtures 'winget-list.txt'))
         $result.Count | Should -Be 4
         $result[0].Id | Should -Be '7zip.7zip'
@@ -31,7 +31,7 @@ Describe 'Read-OSyncWingetList' {
         $result[3].Line | Should -Be 7
     }
 
-    It 'parses the optional A-side installed scope while keeping legacy entries unscoped' {
+    It 'parses the optional A-side installed scope while keeping legacy entries unscoped' -Tag Fast {
         $file = Join-Path $TestDrive 'scopes.txt'
         @('7zip.7zip@26.06 machine', 'Git.Git USER', 'Microsoft.PowerToys') | Set-Content -LiteralPath $file -Encoding UTF8
         $result = @(Read-OSyncWingetList -Path $file)
@@ -43,13 +43,13 @@ Describe 'Read-OSyncWingetList' {
         $result[2].Scope | Should -BeNullOrEmpty
     }
 
-    It 'rejects an unknown scope with the source line number' {
+    It 'rejects an unknown scope with the source line number' -Tag Fast {
         $file = Join-Path $TestDrive 'bad-scope.txt'
         @('7zip.7zip@26.06 machine', 'Git.Git@2.0 global') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncWingetList -Path $file } | Should -Throw -ExpectedMessage '*line 2*scope*'
     }
 
-    It 'skips comments and blank lines and de-duplicates by Id (case-insensitive, first wins)' {
+    It 'skips comments and blank lines and de-duplicates by Id (case-insensitive, first wins)' -Tag Fast {
         $file = Join-Path $TestDrive 'dup.txt'
         @('# comment', '', 'A.B@1.0', 'a.b@2.0', 'C.D') | Set-Content -LiteralPath $file -Encoding UTF8
         $result = @(Read-OSyncWingetList -Path $file)
@@ -59,25 +59,25 @@ Describe 'Read-OSyncWingetList' {
         $result[1].Id | Should -Be 'C.D'
     }
 
-    It 'rejects a single-segment Id with an error message containing the line number' {
+    It 'rejects a single-segment Id with an error message containing the line number' -Tag Fast {
         $file = Join-Path $TestDrive 'badid.txt'
         @('7zip.7zip@24.08', 'Foo.Bar', 'single-segment') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncWingetList -Path $file } | Should -Throw -ExpectedMessage '*line 3*'
     }
 
-    It 'rejects an empty version (Id@) with an error containing the line number' {
+    It 'rejects an empty version (Id@) with an error containing the line number' -Tag Fast {
         $file = Join-Path $TestDrive 'emptyver.txt'
         @('Foo.Bar@') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncWingetList -Path $file } | Should -Throw -ExpectedMessage '*line 1*'
     }
 
-    It 'throws when the file does not exist' {
+    It 'throws when the file does not exist' -Tag Fast {
         { Read-OSyncWingetList -Path (Join-Path $TestDrive 'missing.txt') } | Should -Throw -ExpectedMessage '*not found*'
     }
 }
 
 Describe 'Read-OSyncNpmList' {
-    It 'parses name, name@version and @scope/name[@version] into Name/Version objects' {
+    It 'parses name, name@version and @scope/name[@version] into Name/Version objects' -Tag Fast {
         $result = @(Read-OSyncNpmList -Path (Join-Path $fixtures 'npm-list.txt'))
         $result.Count | Should -Be 4
         $result[0].Name | Should -Be 'lodash'
@@ -90,19 +90,19 @@ Describe 'Read-OSyncNpmList' {
         $result[3].Version | Should -BeNullOrEmpty
     }
 
-    It 'rejects a malformed scoped name with an error containing the line number' {
+    It 'rejects a malformed scoped name with an error containing the line number' -Tag Fast {
         $file = Join-Path $TestDrive 'badscope.txt'
         @('lodash', '@babel') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncNpmList -Path $file } | Should -Throw -ExpectedMessage '*line 2*'
     }
 
-    It 'rejects an uppercase package name with an error containing the line number' {
+    It 'rejects an uppercase package name with an error containing the line number' -Tag Fast {
         $file = Join-Path $TestDrive 'badname.txt'
         @('Lodash') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncNpmList -Path $file } | Should -Throw -ExpectedMessage '*line 1*'
     }
 
-    It 'rejects an empty version (name@) with an error containing the line number' {
+    It 'rejects an empty version (name@) with an error containing the line number' -Tag Fast {
         $file = Join-Path $TestDrive 'emptyver.txt'
         @('lodash@') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncNpmList -Path $file } | Should -Throw -ExpectedMessage '*line 1*'
@@ -110,7 +110,7 @@ Describe 'Read-OSyncNpmList' {
 }
 
 Describe 'Read-OSyncRequirements' {
-    It 'passes the original text through unchanged for a pinned file' {
+    It 'passes the original text through unchanged for a pinned file' -Tag Fast {
         $file = Join-Path $fixtures 'requirements.txt'
         $result = Read-OSyncRequirements -Path $file
         $result | Should -Be ([System.IO.File]::ReadAllText($file))
@@ -118,19 +118,19 @@ Describe 'Read-OSyncRequirements' {
         $result | Should -Match 'requests==2\.32\.3'
     }
 
-    It 'throws for an empty (comment-only) requirements file' {
+    It 'throws for an empty (comment-only) requirements file' -Tag Fast {
         $file = Join-Path $TestDrive 'empty.txt'
         @('# nothing here', '') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncRequirements -Path $file } | Should -Throw -ExpectedMessage '*empty*'
     }
 
-    It 'throws for a -e (editable) line and names the line number' {
+    It 'throws for a -e (editable) line and names the line number' -Tag Fast {
         $file = Join-Path $TestDrive 'editable.txt'
         @('six==1.16.0', '-e ..\localpkg') | Set-Content -LiteralPath $file -Encoding UTF8
         { Read-OSyncRequirements -Path $file } | Should -Throw -ExpectedMessage '*line 2*'
     }
 
-    It 'throws for -r / -c / --requirement / --constraint lines and names the line number' {
+    It 'throws for -r / -c / --requirement / --constraint lines and names the line number' -Tag Fast {
         $cases = @(
             @('-r other.txt'),
             @('--requirement=other.txt'),
@@ -145,7 +145,7 @@ Describe 'Read-OSyncRequirements' {
         }
     }
 
-    It 'warns about unpinned lines (naming the line) but still returns the text' {
+    It 'warns about unpinned lines (naming the line) but still returns the text' -Tag Fast {
         $file = Join-Path $TestDrive 'unpinned.txt'
         @('six==1.16.0', 'requests') | Set-Content -LiteralPath $file -Encoding UTF8
         $warnings = @()

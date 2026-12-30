@@ -5,10 +5,11 @@
     source-state export + chezmoi.exe payload.
 
 .DESCRIPTION
-    The download is MOCKED (Mock Invoke-OSyncDownload) - unit tests never hit
-    the network; the real download happens once in the QA evidence run.
-    Everything runs under $TestDrive; the real config/manifests are never
-    touched.
+    Pure in-process tests (all tagged Fast). Export orchestration mocks the
+    two external boundaries: Invoke-OSyncDownload (copies a pre-built local
+    zip, no network) and Invoke-OSyncRobocopy (Copy-Item tree copy, no
+    robocopy.exe child process). Everything runs under $TestDrive; the real
+    config/manifests and $HOME are never touched.
 
     Run:
       powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests\DotfilesExport.Tests.ps1 -PassThru"
@@ -18,8 +19,9 @@
     Pester 5 runs BeforeAll/It in their own script scopes: the lib files are
     dot-sourced and helper functions are defined INSIDE BeforeAll; data shared
     with the It blocks uses $script: scope (same pattern as the other test
-    files in this plan). The download mock is defined in BeforeEach so every
-    It gets a fresh invocation history for Should -Invoke -Times assertions.
+    files in this plan). Download/robocopy mocks are installed per export
+    Context so pure helper tests and pre-copy validation failures run with
+    zero active mocks.
 #>
 
 Describe 'DotfilesExport' {
@@ -27,6 +29,7 @@ Describe 'DotfilesExport' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Config.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\DotfilesExport.ps1')
 
         # --- fake chezmoi release zip (a real zip containing chezmoi.exe) ---
@@ -91,32 +94,42 @@ Describe 'DotfilesExport' {
             catch { $caught = $_ }
             return $caught
         }
-    }
 
-    BeforeEach {
-        # Fresh mock per test: copies the pre-built fake zip to the requested
-        # OutFile, exactly like a real download would (parent dir creation
-        # included - the real Invoke-OSyncDownload creates it too).
-        Mock Invoke-OSyncDownload {
-            $parent = Split-Path -Parent $OutFile
-            if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        function Install-OTestExportBoundaryMocks {
+            # Fresh mocks per test: the download copies the pre-built fake zip
+            # to OutFile (no network); the robocopy Fake mirrors the source
+            # tree into Destination with Copy-Item (no robocopy.exe) and
+            # returns success exit code 1.
+            Mock Invoke-OSyncDownload {
+                param([string]$Uri, [string]$OutFile)
+                $parent = Split-Path -Parent $OutFile
+                if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+                    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $script:FakeZip -Destination $OutFile -Force
             }
-            Copy-Item -LiteralPath $script:FakeZip -Destination $OutFile -Force
+            Mock Invoke-OSyncRobocopy {
+                param([string]$Source, [string]$Destination, [string[]]$ExtraArgs)
+                if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
+                    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+                }
+                Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
+                return 1
+            }
         }
     }
 
     Context 'Assert-OSyncDotfilesSource - source state validation' {
-        It 'accepts a plain source state' {
+        It 'accepts a plain source state' -Tag 'Fast' {
             Assert-OSyncDotfilesSource -SourceDir $script:DotfilesSource | Should -BeTrue
         }
 
-        It 'throws for a missing directory' {
+        It 'throws for a missing directory' -Tag 'Fast' {
             $err = Invoke-OTestThrowing { Assert-OSyncDotfilesSource -SourceDir (Join-Path $TestDrive 'nope') }
             $err.Exception.Message | Should -Match 'not found'
         }
 
-        It 'rejects a root-level .chezmoiexternal.toml naming the file' {
+        It 'rejects a root-level .chezmoiexternal.toml naming the file' -Tag 'Fast' {
             $dir = Join-Path $TestDrive 'ext-root'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $dir '.chezmoiexternal.toml') -Value 'x' -Encoding ASCII
@@ -125,7 +138,7 @@ Describe 'DotfilesExport' {
             $err.Exception.Message | Should -Match '\.chezmoiexternal\.toml'
         }
 
-        It 'rejects a NESTED .chezmoiexternal.json naming the file' {
+        It 'rejects a NESTED .chezmoiexternal.json naming the file' -Tag 'Fast' {
             $dir = Join-Path $TestDrive 'ext-nested'
             New-Item -ItemType Directory -Path (Join-Path $dir 'deep\deeper') -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $dir 'deep\deeper\.chezmoiexternal.json') -Value '{}' -Encoding ASCII
@@ -134,7 +147,7 @@ Describe 'DotfilesExport' {
             $err.Exception.Message | Should -Match '\.chezmoiexternal\.json'
         }
 
-        It 'rejects a bare .chezmoiexternal file (no extension)' {
+        It 'rejects a bare .chezmoiexternal file (no extension)' -Tag 'Fast' {
             $dir = Join-Path $TestDrive 'ext-bare'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $dir '.chezmoiexternal') -Value 'x' -Encoding ASCII
@@ -142,7 +155,7 @@ Describe 'DotfilesExport' {
             $err.Exception.Message | Should -Match 'offline does not support externals'
         }
 
-        It 'accepts a file named chezmoiexternal.toml WITHOUT the leading dot' {
+        It 'accepts a file named chezmoiexternal.toml WITHOUT the leading dot' -Tag 'Fast' {
             $dir = Join-Path $TestDrive 'ext-nodot'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $dir 'chezmoiexternal.toml') -Value 'x' -Encoding ASCII
@@ -151,40 +164,40 @@ Describe 'DotfilesExport' {
     }
 
     Context 'Get-OSyncChezmoiTomlContent - generated template' {
-        It 'contains an empty [data] section and commented examples' {
+        It 'contains an empty [data] section and commented examples' -Tag 'Fast' {
             $content = Get-OSyncChezmoiTomlContent
             $content | Should -Match '\[data\]'
             $content | Should -Match 'name = "user"'
             $content | Should -Match 'email = "user@example.com"'
         }
 
-        It 'never enables the symlink feature' {
-            (Get-OSyncChezmoiTomlContent) | Should -Not -Match '(?i)symlink'
+        It 'never enables the symlink feature' -Tag 'Fast' {
+            (Get-OSyncChezmoiTomlContent) | Should -Not -Match '(?im)^\s*symlink\s*='
         }
     }
 
     Context 'Get-OSyncFileSha256' {
-        It 'computes the known sha256 of a small file' {
+        It 'computes the known sha256 of a small file' -Tag 'Fast' {
             $f = Join-Path $TestDrive 'abc.txt'
             Set-Content -LiteralPath $f -Value 'abc' -NoNewline -Encoding ASCII
             Get-OSyncFileSha256 -Path $f | Should -Be 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
         }
 
-        It 'throws for a missing file' {
+        It 'throws for a missing file' -Tag 'Fast' {
             $err = Invoke-OTestThrowing { Get-OSyncFileSha256 -Path (Join-Path $TestDrive 'missing.bin') }
             $err.Exception.Message | Should -Match 'not found'
         }
     }
 
     Context 'Expand-OSyncChezmoiZip' {
-        It 'extracts chezmoi.exe from the zip' {
+        It 'extracts chezmoi.exe from the zip' -Tag 'Fast' {
             $dest = Join-Path $TestDrive 'extract-ok'
             $target = Expand-OSyncChezmoiZip -ZipPath $script:FakeZip -Destination $dest
             Test-Path -LiteralPath $target -PathType Leaf | Should -BeTrue
             (Get-Content -LiteralPath $target -Raw) | Should -Be (Get-Content -LiteralPath (Join-Path $script:FakeExeDir 'chezmoi.exe') -Raw)
         }
 
-        It 'throws when the zip has no chezmoi.exe entry' {
+        It 'throws when the zip has no chezmoi.exe entry' -Tag 'Fast' {
             $dir = Join-Path $TestDrive 'noexe-dir'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $dir 'readme.txt') -Value 'hi' -Encoding ASCII
@@ -195,8 +208,10 @@ Describe 'DotfilesExport' {
         }
     }
 
-    Context 'Export-OSyncDotfiles - happy path (mocked download)' {
-        It 'exports the source state identical and lands chezmoi.exe on hash match' {
+    Context 'Export-OSyncDotfiles - happy path (mocked download and robocopy)' {
+        BeforeEach { Install-OTestExportBoundaryMocks }
+
+        It 'exports the source state identical and lands chezmoi.exe on hash match' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-happy'
             $report = Export-OSyncDotfiles -Config (New-OTestConfig) -StagingDir $staging
 
@@ -222,13 +237,13 @@ Describe 'DotfilesExport' {
             $report.chezmoi.exePath | Should -Be $exe
         }
 
-        It 'downloads the zip when it is missing from staging' {
+        It 'downloads the zip when it is missing from staging' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-dl'
             $null = Export-OSyncDotfiles -Config (New-OTestConfig) -StagingDir $staging
             Should -Invoke Invoke-OSyncDownload -Times 1 -Exactly
         }
 
-        It 'reuses an existing zip - no second download' {
+        It 'reuses an existing zip - no second download' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-reuse'
             $null = Export-OSyncDotfiles -Config (New-OTestConfig) -StagingDir $staging
             # If the second run tried to download, this mock throws and the
@@ -238,7 +253,7 @@ Describe 'DotfilesExport' {
             $report.status | Should -Be 'ok'
         }
 
-        It 'copies manifests\dotfiles.toml when present (byte-identical)' {
+        It 'copies manifests\dotfiles.toml when present (byte-identical)' -Tag 'Fast' {
             $repo = Join-Path $TestDrive 'repo-toml'
             New-Item -ItemType Directory -Path (Join-Path $repo 'manifests\dotfiles') -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $repo 'manifests\dotfiles\dot_testfile.txt') -Value 'x' -Encoding UTF8
@@ -253,7 +268,7 @@ Describe 'DotfilesExport' {
             (Get-Content -LiteralPath $copied -Raw) | Should -Be (Get-Content -LiteralPath $toml -Raw)
         }
 
-        It 'returns a SINGLE report object - no leaked log paths in the pipeline' {
+        It 'returns a SINGLE report object - no leaked log paths in the pipeline' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-leak'
             $report = Export-OSyncDotfiles -Config (New-OTestConfig) -StagingDir $staging
             $report -is [System.Array] | Should -BeFalse
@@ -264,7 +279,9 @@ Describe 'DotfilesExport' {
     }
 
     Context 'Export-OSyncDotfiles - hash gate paths' {
-        It 'PIN-ME prints the actual hash and exits non-zero (no exe extracted)' {
+        BeforeEach { Install-OTestExportBoundaryMocks }
+
+        It 'PIN-ME prints the actual hash and exits non-zero (no exe extracted)' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-pinme'
             $err = Invoke-OTestThrowing { Export-OSyncDotfiles -Config (New-OTestConfig -Sha256 'PIN-ME') -StagingDir $staging }
             $err | Should -Not -BeNullOrEmpty
@@ -273,7 +290,7 @@ Describe 'DotfilesExport' {
             Test-Path -LiteralPath (Join-Path $staging 'runtime\chezmoi\chezmoi.exe') | Should -BeFalse
         }
 
-        It 'mismatched hash aborts naming expected AND actual (no exe extracted)' {
+        It 'mismatched hash aborts naming expected AND actual (no exe extracted)' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-mismatch'
             $wrong = ('a' * 64)
             $err = Invoke-OTestThrowing { Export-OSyncDotfiles -Config (New-OTestConfig -Sha256 $wrong) -StagingDir $staging }
@@ -286,13 +303,13 @@ Describe 'DotfilesExport' {
     }
 
     Context 'Export-OSyncDotfiles - source validation failures' {
-        It 'fails when the source directory is missing' {
+        It 'fails when the source directory is missing' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-missing'
             $err = Invoke-OTestThrowing { Export-OSyncDotfiles -Config (New-OTestConfig -SourceDir 'manifests\does-not-exist') -StagingDir $staging }
             $err.Exception.Message | Should -Match 'not found'
         }
 
-        It 'rejects a source state containing .chezmoiexternal.toml with an explicit error' {
+        It 'rejects a source state containing .chezmoiexternal.toml with an explicit error' -Tag 'Fast' {
             $repo = Join-Path $TestDrive 'repo-ext'
             $src = Join-Path $repo 'manifests\dotfiles'
             New-Item -ItemType Directory -Path $src -Force | Out-Null

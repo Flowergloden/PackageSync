@@ -77,7 +77,7 @@ Describe 'WingetApply: exit-code mapping table (mocked winget invocation)' {
         }
     }
 
-    It 'exit 0 -> ok, state record written with version and sha256' {
+    It 'exit 0 -> ok, state record written with version and sha256' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'state-ok'
         $cfg = & $script:NewConfig $stateDir
         $script:mockExitCode = 0
@@ -96,7 +96,7 @@ Describe 'WingetApply: exit-code mapping table (mocked winget invocation)' {
         $state.winget['7zip.7zip'].sha256 | Should -Be 'db407a4f6d4999e5c7bc00ce8a882be94717b56e7fa68140fe3f12605d91643e'
     }
 
-    It 'treats winget 0x8A150109 (installer exit 3010) as success requiring reboot' {
+    It 'treats winget 0x8A150109 (installer exit 3010) as success requiring reboot' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'state-reboot-required'
         $cfg = & $script:NewConfig $stateDir
         $script:mockExitCode = -1978334967
@@ -110,38 +110,27 @@ Describe 'WingetApply: exit-code mapping table (mocked winget invocation)' {
         $state = Get-OSyncState -Category winget -StateDir $stateDir
         $state.winget['7zip.7zip'].version | Should -Be '26.02'
     }
-    It 'each satisfied exit code maps to satisfied and writes the state record' {
-        # The constant currently holds @(0); 0 is handled by the ok branch, so
-        # extend it with a representative NON-ZERO satisfied code to exercise
-        # the satisfied branch (the real observed codes are pinned after QA).
-        # -1978273215 == 0x8A150011, winget's "already installed" code.
-        $script:WingetSatisfiedExitCodes = @(0, -1978273215)
+    It 'uses the manifest satisfied contract @(0): classic non-zero no-upgrade exit codes fail without a state record' -Tag Fast {
+        (@($script:WingetSatisfiedExitCodes) -join ',') | Should -Be '0'
+        $stateDir = Join-Path $TestDrive 'state-manifest-no-upgrade'
+        $cfg = & $script:NewConfig $stateDir
+        $script:mockExitCode = -1978335189 # 0x8A15002B: --id no-applicable-upgrade, NOT satisfied for --manifest
 
-        foreach ($code in $script:WingetSatisfiedExitCodes) {
-            $stateDir = Join-Path $TestDrive ('state-sat-{0}' -f $code)
-            $cfg = & $script:NewConfig $stateDir
-            $script:mockExitCode = $code
+        { Invoke-OSyncWingetApply -WorkDir $script:work -Config $cfg } |
+            Should -Throw -ExpectedMessage '*failed to install*7zip.7zip*'
 
-            $report = Invoke-OSyncWingetApply -WorkDir $script:work -Config $cfg
+        $state = Get-OSyncState -Category winget -StateDir $stateDir
+        $state.winget.Keys | Should -Not -Contain '7zip.7zip'
 
-            if ($code -eq 0) {
-                $report.ok.Count | Should -Be 1
-                $report.satisfied.Count | Should -Be 0
-            }
-            else {
-                $report.satisfied.Count | Should -Be 1
-                $report.satisfied[0].Id | Should -Be '7zip.7zip'
-                $report.satisfied[0].ExitCode | Should -Be $code
-                $report.ok.Count | Should -Be 0
-            }
-            $report.failed.Count | Should -Be 0
-
-            $state = Get-OSyncState -Category winget -StateDir $stateDir
-            $state.winget['7zip.7zip'].version | Should -Be '26.02'
-        }
+        $script:mockExitCode = 0
+        $report = Invoke-OSyncWingetApply -WorkDir $script:work -Config $cfg
+        $report.ok.Count | Should -Be 1
+        $report.satisfied.Count | Should -Be 0
+        $report.failed.Count | Should -Be 0
+        (Get-OSyncState -Category winget -StateDir $stateDir).winget['7zip.7zip'].version | Should -Be '26.02'
     }
 
-    It 'non-zero non-satisfied exit -> failed, no state record, aggregate throws' {
+    It 'non-zero non-satisfied exit -> failed, no state record, aggregate throws' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'state-fail'
         $cfg = & $script:NewConfig $stateDir
         $script:mockExitCode = 1
@@ -154,7 +143,7 @@ Describe 'WingetApply: exit-code mapping table (mocked winget invocation)' {
         $state.winget.Keys | Should -Not -Contain '7zip.7zip'
     }
 
-    It 'a failed package does not stop later packages (aggregate still throws)' {
+    It 'a failed package does not stop later packages (aggregate still throws)' -Tag Fast {
         $work = Join-Path $TestDrive 'work-continue'
         & $script:NewWorkCopy $work
         $pkgDir2 = Join-Path $work 'winget\second.Pkg'
@@ -178,7 +167,7 @@ Describe 'WingetApply: exit-code mapping table (mocked winget invocation)' {
         $state.winget['7zip.7zip'].version | Should -Be '26.02'
     }
 
-    It 'a package directory without any YAML is recorded as failed (exit -1)' {
+    It 'a package directory without any YAML is recorded as failed (exit -1)' -Tag Fast {
         $work = Join-Path $TestDrive 'work-nomanifest'
         & $script:NewWorkCopy $work
         New-Item -ItemType Directory -Path (Join-Path $work 'winget\empty.Pkg') -Force | Out-Null
@@ -195,7 +184,7 @@ Describe 'WingetApply: exit-code mapping table (mocked winget invocation)' {
         $state.winget['7zip.7zip'].version | Should -Be '26.02'
     }
 
-    It 'returns a SINGLE report object - no leaked log paths in the pipeline' {
+    It 'returns a SINGLE report object - no leaked log paths in the pipeline' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'state-shape'
         $cfg = & $script:NewConfig $stateDir
         $script:mockExitCode = 0
@@ -256,7 +245,7 @@ Describe 'WingetApply: packages.txt / runtime exclusion (work copy runtime-winge
         }
     }
 
-    It 'excludes runtime IDs read from the WORK COPY runtime-winget.txt' {
+    It 'excludes runtime IDs read from the WORK COPY runtime-winget.txt' -Tag Fast {
         $work = Join-Path $TestDrive 'work-excl'
         & $script:NewWorkCopy $work
         Add-Content -LiteralPath (Join-Path $work 'winget\packages.txt') -Value "Python.Python.3.12@3.12.10`nOpenJS.NodeJS.LTS@24.19.0"
@@ -282,7 +271,7 @@ Describe 'WingetApply: packages.txt / runtime exclusion (work copy runtime-winge
         $state.winget.Keys | Should -Not -Contain 'OpenJS.NodeJS.LTS'
     }
 
-    It 'treats a missing runtime-winget.txt as no exclusions' {
+    It 'treats a missing runtime-winget.txt as no exclusions' -Tag Fast {
         $work = Join-Path $TestDrive 'work-noexcl'
         & $script:NewWorkCopy $work
         Add-Content -LiteralPath (Join-Path $work 'winget\packages.txt') -Value 'Python.Python.3.12@3.12.10'
@@ -297,7 +286,7 @@ Describe 'WingetApply: packages.txt / runtime exclusion (work copy runtime-winge
             Should -Throw -ExpectedMessage '*Python.Python.3.12*'
     }
 
-    It 'empty packages.txt -> empty report, no install attempted, no server start' {
+    It 'empty packages.txt -> empty report, no install attempted, no server start' -Tag Fast {
         $work = Join-Path $TestDrive 'work-empty'
         New-Item -ItemType Directory -Path (Join-Path $work 'winget') -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), '', (New-Object System.Text.UTF8Encoding($true)))
@@ -361,7 +350,7 @@ Describe 'WingetApply: port-coupling guard (Oracle r7-4)' {
         }
     }
 
-    It 'fails fast when a rewritten YAML port differs from config.httpPort' {
+    It 'fails fast when a rewritten YAML port differs from config.httpPort' -Tag Fast {
         $work = Join-Path $TestDrive 'work-portbad'
         & $script:NewWorkCopy $work
         $yaml = Join-Path $work 'winget\7zip.7zip\7-Zip_26.02_Machine_X64_wix_zh-CN.yaml'
@@ -378,7 +367,7 @@ Describe 'WingetApply: port-coupling guard (Oracle r7-4)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'fails fast on an unparseable InstallerUrl (cannot prove coupling)' {
+    It 'fails fast on an unparseable InstallerUrl (cannot prove coupling)' -Tag Fast {
         $work = Join-Path $TestDrive 'work-portbad2'
         & $script:NewWorkCopy $work
         $yaml = Join-Path $work 'winget\7zip.7zip\7-Zip_26.02_Machine_X64_wix_zh-CN.yaml'
@@ -393,7 +382,7 @@ Describe 'WingetApply: port-coupling guard (Oracle r7-4)' {
             Should -Throw -ExpectedMessage '*port-coupling*'
     }
 
-    It 'passes when all YAML ports match config.httpPort' {
+    It 'passes when all YAML ports match config.httpPort' -Tag Fast {
         $work = Join-Path $TestDrive 'work-portok'
         & $script:NewWorkCopy $work
 
@@ -420,32 +409,6 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
 
         $script:fixtureDir = Join-Path $PSScriptRoot 'fixtures\winget\7zip.7zip'
 
-        # Fake winget: a .cmd stub that records every command line and exits 0.
-        $script:recordFile = Join-Path $TestDrive 'winget-args.txt'
-        $script:fakeWinget = Join-Path $TestDrive 'fakewinget.cmd'
-        $fakeContent = "@echo off`r`necho %* >> `"$($script:recordFile)`"`r`nexit /b 0"
-        [System.IO.File]::WriteAllText($script:fakeWinget, $fakeContent, [System.Text.Encoding]::ASCII)
-
-        $script:work = Join-Path $TestDrive 'work-cmd'
-        $pkgDir = Join-Path $script:work 'winget\7zip.7zip'
-        New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $script:fixtureDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') -Destination $pkgDir
-        [System.IO.File]::WriteAllBytes((Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.msi'), [byte[]]@(1, 2, 3))
-        ConvertTo-OSyncWingetYamlContent -YamlPath (Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') `
-            -IdDir $pkgDir -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788 | Out-Null
-        [System.IO.File]::WriteAllText((Join-Path $script:work 'winget\packages.txt'), "7zip.7zip@26.02`r`n", (New-Object System.Text.UTF8Encoding($true)))
-
-        $script:cfg = [pscustomobject]@{
-            role     = 'B'
-            stateDir = (Join-Path $TestDrive 'state-cmd')
-            httpPort = 8788
-            winget   = [pscustomobject]@{ scope = 'machine'; architecture = 'x64' }
-        }
-
-        # P2 state-match skip makes a SHARED stateDir leaky across tests (a
-        # successful install in one test records winget/7zip.7zip, and later
-        # tests would then skip the winget call they exist to observe). Each
-        # command-line test below therefore gets its OWN fresh stateDir.
         $script:NewCmdConfig = {
             param([string]$StateDir)
             return [pscustomobject]@{
@@ -460,7 +423,27 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
         Mock Stop-OSyncHttpServer { }
     }
 
-    It 'passes install --manifest (manifest-only staging dir) --scope user --architecture x64 --accept-package-agreements --accept-source-agreements --disable-interactivity (user-first)' {
+    BeforeEach {
+        $script:cmdCaseRoot = Join-Path $TestDrive ('cmd-' + [guid]::NewGuid().ToString('N'))
+        $script:recordFile = Join-Path $script:cmdCaseRoot 'winget-args.txt'
+        $script:fakeWinget = Join-Path $script:cmdCaseRoot 'fakewinget.cmd'
+        $fakeContent = "@echo off`r`necho %* >> `"$($script:recordFile)`"`r`nexit /b 0"
+        New-Item -ItemType Directory -Path $script:cmdCaseRoot -Force | Out-Null
+        [System.IO.File]::WriteAllText($script:fakeWinget, $fakeContent, [System.Text.Encoding]::ASCII)
+
+        $script:work = Join-Path $script:cmdCaseRoot 'work-cmd'
+        $pkgDir = Join-Path $script:work 'winget\7zip.7zip'
+        New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $script:fixtureDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') -Destination $pkgDir
+        [System.IO.File]::WriteAllBytes((Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.msi'), [byte[]]@(1, 2, 3))
+        ConvertTo-OSyncWingetYamlContent -YamlPath (Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') `
+            -IdDir $pkgDir -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788 | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $script:work 'winget\packages.txt'), "7zip.7zip@26.02`r`n", (New-Object System.Text.UTF8Encoding($true)))
+
+        $script:cfg = & $script:NewCmdConfig (Join-Path $script:cmdCaseRoot 'state-cmd')
+    }
+
+    It 'passes install --manifest (manifest-only staging dir) --scope user --architecture x64 --accept-package-agreements --accept-source-agreements --disable-interactivity (user-first)' -Tag Medium {
         $report = Invoke-OSyncWingetApply -WorkDir $script:work -Config $script:cfg -WingetExePath $script:fakeWinget
 
         $report.ok.Count | Should -Be 1
@@ -471,7 +454,7 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
             Should -BeTrue
     }
 
-    It 'stages a manifest-ONLY flat directory (no installers, no subdirectories) for the --manifest argument' {
+    It 'stages a manifest-ONLY flat directory (no installers, no subdirectories) for the --manifest argument' -Tag Medium {
         $cfg = & $script:NewCmdConfig (Join-Path $TestDrive 'state-cmd-flat')
         $report = Invoke-OSyncWingetApply -WorkDir $script:work -Config $cfg -WingetExePath $script:fakeWinget
 
@@ -484,7 +467,7 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
         $files[0].Name | Should -Be '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml'
     }
 
-    It 'excludes Dependencies\ subdirectory YAMLs from staging (different PackageIdentifier would confuse winget)' {
+    It 'excludes Dependencies\ subdirectory YAMLs from staging (different PackageIdentifier would confuse winget)' -Tag Medium {
         $depDir = Join-Path $script:work 'winget\7zip.7zip\Dependencies'
         New-Item -ItemType Directory -Path $depDir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $depDir 'Dep_1.0.0_Machine_X64_msi_en-US.yaml'),
@@ -503,11 +486,7 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
         $files[0].Name | Should -Be '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml'
     }
 
-    It 'detects msix/appx InstallerType and overrides scope to user' {
-        # Clear the accumulated record from earlier tests (the fake winget
-        # .cmd appends with >>).
-        Clear-Content -LiteralPath $script:recordFile -Force -ErrorAction SilentlyContinue
-
+    It 'detects msix/appx InstallerType and overrides scope to user' -Tag Medium {
         # Build a work copy with a MSIX manifest.
         $work = Join-Path $TestDrive 'work-msix'
         $pkgDir = Join-Path $work 'winget\Microsoft.PowerToys'
@@ -535,10 +514,8 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
         $report.ok.Count | Should -Be 1
     }
 
-    It 'installs non-MSIX packages user-first (single user attempt, no machine retry on success)' {
-        Clear-Content -LiteralPath $script:recordFile -Force -ErrorAction SilentlyContinue
-
-        $cfg = & $script:NewCmdConfig (Join-Path $TestDrive 'state-cmd-nomsix')
+    It 'installs non-MSIX packages user-first (single user attempt, no machine retry on success)' -Tag Medium {
+        $cfg = & $script:NewCmdConfig (Join-Path $script:cmdCaseRoot 'state-cmd-nomsix')
         $report = Invoke-OSyncWingetApply -WorkDir $script:work -Config $cfg -WingetExePath $script:fakeWinget
 
         $recorded = Get-Content -LiteralPath $script:recordFile -Raw
@@ -547,10 +524,8 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
         $report.ok.Count | Should -Be 1
     }
 
-    It 'overrides scope for an explicitly user-scoped non-MSIX installer' {
-        Clear-Content -LiteralPath $script:recordFile -Force -ErrorAction SilentlyContinue
-
-        $work = Join-Path $TestDrive 'work-user-scope'
+    It 'overrides scope for an explicitly user-scoped non-MSIX installer' -Tag Medium {
+        $work = Join-Path $script:cmdCaseRoot 'work-user-scope'
         $pkgDir = Join-Path $work 'winget\synthetic.UserScope'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $pkgDir 'User Scope_1.0.0_User_X64_nsis_en-US.yaml'),
@@ -567,7 +542,7 @@ Describe 'WingetApply: winget command line (fake winget .cmd)' {
         $recorded -notmatch 'install .*--scope machine' | Should -BeTrue
         $report.ok.Count | Should -Be 1
     }
-    It 're-derives winget.exe via Resolve-OSyncWingetExePath when no -WingetExePath is given' {
+    It 're-derives winget.exe via Resolve-OSyncWingetExePath when no -WingetExePath is given' -Tag Medium {
         Mock Resolve-OSyncWingetExePath { return $script:fakeWinget }
 
         $cfg = & $script:NewCmdConfig (Join-Path $TestDrive 'state-cmd-rederive')
@@ -633,7 +608,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         }
     }
 
-    It 'skips install from the local version record without resolving or querying winget' {
+    It 'skips install from the local version record without resolving or querying winget' -Tag Fast {
         $work = Join-Path $TestDrive 'work-skip'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-skip'
@@ -653,7 +628,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'skips a scoped package only when both version and recorded scope match' {
+    It 'skips a scoped package only when both version and recorded scope match' -Tag Fast {
         $work = Join-Path $TestDrive 'work-scope-match'
         & $script:NewWorkCopy $work
         [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 user`r`n", (New-Object System.Text.UTF8Encoding($true)))
@@ -670,7 +645,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'reinstalls a same-version scope mismatch at the A-side target and updates the local record' {
+    It 'reinstalls a same-version scope mismatch at the A-side target and updates the local record' -Tag Fast {
         $work = Join-Path $TestDrive 'work-scope-mismatch'
         & $script:NewWorkCopy $work
         [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 machine`r`n", (New-Object System.Text.UTF8Encoding($true)))
@@ -688,7 +663,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         $state.winget['7zip.7zip'].scope | Should -Be 'machine'
     }
 
-    It 'backfills a missing local scope instead of skipping a scoped delivery' {
+    It 'backfills a missing local scope instead of skipping a scoped delivery' -Tag Fast {
         $work = Join-Path $TestDrive 'work-scope-backfill'
         & $script:NewWorkCopy $work
         [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 user`r`n", (New-Object System.Text.UTF8Encoding($true)))
@@ -703,23 +678,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         $state.winget['7zip.7zip'].scope | Should -Be 'user'
     }
 
-    It 'reports scope-mismatch in WhatIf without invoking winget' {
-        $work = Join-Path $TestDrive 'work-scope-whatif'
-        & $script:NewWorkCopy $work
-        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 machine`r`n", (New-Object System.Text.UTF8Encoding($true)))
-        $stateDir = Join-Path $TestDrive 'state-scope-whatif'
-        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -Scope 'user' -StateDir $stateDir | Out-Null
-
-        $plan = @(Get-OSyncWingetWhatIfPlan -RepoRoot $work -Config (& $script:NewConfig $stateDir))
-
-        $plan[0].Status | Should -Be 'scope-mismatch'
-        $plan[0].TargetScope | Should -Be 'machine'
-        $plan[0].Action | Should -BeLike '*scope=machine*'
-        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
-        Should -Invoke Invoke-OSyncWingetElevated -Times 0 -Scope It
-    }
-
-    It 'skips reinstall without using the offline local ARP catalog' {
+    It 'skips reinstall without using the offline local ARP catalog' -Tag Fast {
         $work = Join-Path $TestDrive 'work-offline-skip'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-offline-skip'
@@ -744,7 +703,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'ignores local catalog ambiguity when the local version record matches' {
+    It 'ignores local catalog ambiguity when the local version record matches' -Tag Fast {
         $work = Join-Path $TestDrive 'work-offline-unknown'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-offline-unknown'
@@ -769,7 +728,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'does not revalidate or reinstall a matching local version when winget would report uninstalled' {
+    It 'does not revalidate or reinstall a matching local version when winget would report uninstalled' -Tag Fast {
         $work = Join-Path $TestDrive 'work-uninstalled'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-uninstalled'
@@ -789,7 +748,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'skips when the version matches even if the recorded sha256 differs' {
+    It 'skips when the version matches even if the recorded sha256 differs' -Tag Fast {
         $work = Join-Path $TestDrive 'work-shadiff'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-shadiff'
@@ -804,7 +763,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'installs normally when the recorded version differs' {
+    It 'installs normally when the recorded version differs' -Tag Fast {
         $work = Join-Path $TestDrive 'work-verdiff'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-verdiff'
@@ -817,7 +776,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Invoke-OSyncWingetInstall -Times 1 -Scope It
     }
 
-    It 'installs normally when no state record exists' {
+    It 'installs normally when no state record exists' -Tag Fast {
         $work = Join-Path $TestDrive 'work-norec'
         & $script:NewWorkCopy $work
         $stateDir = Join-Path $TestDrive 'state-norec'
@@ -829,7 +788,7 @@ Describe 'WingetApply: state-match skip (P2 incremental)' {
         Should -Invoke Invoke-OSyncWingetInstall -Times 1 -Scope It
     }
 
-    It 'skips only the matched package in a mixed set' {
+    It 'skips only the matched package in a mixed set' -Tag Fast {
         $work = Join-Path $TestDrive 'work-mixed'
         & $script:NewWorkCopy $work
         $pkgDir2 = Join-Path $work 'winget\second.Pkg'
@@ -868,7 +827,7 @@ Describe 'WingetApply: inline Dependencies stripping' {
         . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
     }
 
-    It 'Remove-OSyncWingetDependencies extracts deps and strips the block (indented Dependencies)' {
+    It 'Remove-OSyncWingetDependencies extracts deps and strips the block (indented Dependencies)' -Tag Fast {
         $yaml = @'
 PackageIdentifier: RequiresDep
 PackageVersion: 1.0.0
@@ -895,7 +854,7 @@ ManifestVersion: 1.12.0
         $result.CleanYaml -match '(?m)^ManifestType: merged' | Should -BeTrue
     }
 
-    It 'returns unchanged YAML when there is no Dependencies section' {
+    It 'returns unchanged YAML when there is no Dependencies section' -Tag Fast {
         $yaml = @'
 PackageIdentifier: NoDeps
 PackageVersion: 1.0.0
@@ -912,7 +871,7 @@ ManifestVersion: 1.12.0
         $result.CleanYaml | Should -Be $yaml
     }
 
-    It 'stages a YAML that had Dependencies stripped from it (staging integration)' {
+    It 'stages a YAML that had Dependencies stripped from it (staging integration)' -Tag Fast {
         $work = Join-Path $TestDrive 'work-dep-strip'
         $pkgDir = Join-Path $work 'winget\RequiresDep.Demo'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
@@ -936,6 +895,73 @@ ManifestVersion: 1.12.0
         $text -match '(?m)^\s*Dependencies:' | Should -BeExactly $false
     }
 }
+Describe 'WingetApply: install outcome classifier (pure)' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
+    }
+
+    It 'maps exit 0 and reboot-required exit codes to ok before satisfied, and honours timeout' -Tag Fast {
+        (@($script:WingetSatisfiedExitCodes) -join ',') | Should -Be '0'
+        Get-OSyncWingetInstallOutcome -ExitCode 0 | Should -Be 'ok'
+        Get-OSyncWingetInstallOutcome -ExitCode -1978334967 | Should -Be 'ok'
+        Get-OSyncWingetInstallOutcome -ExitCode 0 -TimedOut | Should -Be 'timedout'
+    }
+
+    It 'maps non-zero non-success exit codes to failed under the manifest contract' -Tag Fast {
+        Get-OSyncWingetInstallOutcome -ExitCode -1978335189 | Should -Be 'failed'
+        Get-OSyncWingetInstallOutcome -ExitCode -1978273215 | Should -Be 'failed'
+        Get-OSyncWingetInstallOutcome -ExitCode 1 | Should -Be 'failed'
+    }
+}
+
+Describe 'WingetApply: WhatIf scope plan from local records' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\ManifestParse.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\WingetExport.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\HttpServer.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\State.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
+
+        $script:fixtureDir = Join-Path $PSScriptRoot 'fixtures\winget\7zip.7zip'
+        $script:goldenSha = 'db407a4f6d4999e5c7bc00ce8a882be94717b56e7fa68140fe3f12605d91643e'
+        $script:NewWorkCopy = {
+            param([string]$Root)
+            $pkgDir = Join-Path $Root 'winget\7zip.7zip'
+            New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:fixtureDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') -Destination $pkgDir
+            [System.IO.File]::WriteAllBytes((Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.msi'), [byte[]]@(1, 2, 3))
+            ConvertTo-OSyncWingetYamlContent -YamlPath (Join-Path $pkgDir '7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') `
+                -IdDir $pkgDir -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788 | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $Root 'winget\packages.txt'), "7zip.7zip@26.02`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        }
+
+        Mock Invoke-OSyncWingetInstall { throw 'WhatIf plan must not invoke winget' }
+        Mock Invoke-OSyncWingetElevated { throw 'WhatIf plan must not elevate winget' }
+    }
+
+    It 'reports scope-mismatch in WhatIf without invoking winget' -Tag Fast {
+        $work = Join-Path $TestDrive 'work-scope-whatif'
+        & $script:NewWorkCopy $work
+        [System.IO.File]::WriteAllText((Join-Path $work 'winget\packages.txt'), "7zip.7zip@26.02 machine`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $stateDir = Join-Path $TestDrive 'state-scope-whatif'
+        Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 $script:goldenSha -Scope 'user' -StateDir $stateDir | Out-Null
+
+        $plan = @(Get-OSyncWingetWhatIfPlan -RepoRoot $work -Config ([pscustomobject]@{
+            stateDir = $stateDir; httpPort = 8788; winget = [pscustomobject]@{ scope = 'machine'; architecture = 'x64' }
+        }))
+
+        $plan[0].Status | Should -Be 'scope-mismatch'
+        $plan[0].TargetScope | Should -Be 'machine'
+        $plan[0].Action | Should -BeLike '*scope=machine*'
+        Should -Invoke Invoke-OSyncWingetInstall -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncWingetElevated -Times 0 -Scope It
+    }
+}
+
 Describe 'Winget.Common: portable type and scope-retry detection (pure functions)' {
 
     BeforeAll {
@@ -943,7 +969,7 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
     }
 
     Context 'Test-OSyncWingetIsPortable' {
-        It 'returns $true for a zip installer with NestedInstallerType: portable' {
+        It 'returns $true for a zip installer with NestedInstallerType: portable' -Tag Fast {
             $dir = Join-Path $TestDrive 'portable-zip'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $dir 'p.yaml'),
@@ -952,7 +978,7 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
             Test-OSyncWingetIsPortable -PackageDir $dir | Should -BeTrue
         }
 
-        It 'returns $true for a bare InstallerType: portable' {
+        It 'returns $true for a bare InstallerType: portable' -Tag Fast {
             $dir = Join-Path $TestDrive 'portable-bare'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $dir 'p.yaml'), 'InstallerType: portable',
@@ -960,7 +986,7 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
             Test-OSyncWingetIsPortable -PackageDir $dir | Should -BeTrue
         }
 
-        It 'returns $false for wix / inno / msix / exe manifests' {
+        It 'returns $false for wix / inno / msix / exe manifests' -Tag Fast {
             foreach ($type in @('wix', 'inno', 'msix', 'exe', 'burn', 'nullsoft')) {
                 $dir = Join-Path $TestDrive ('np-' + $type)
                 New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -970,18 +996,18 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
             }
         }
 
-        It 'returns $false for a missing directory' {
+        It 'returns $false for a missing directory' -Tag Fast {
             Test-OSyncWingetIsPortable -PackageDir (Join-Path $TestDrive 'does-not-exist') | Should -BeFalse
         }
     }
 
     Context 'Test-OSyncWingetNeedsMachineScopeRetry (user-first escalation whitelist)' {
-        It 'returns $true for no-applicable-installer and access-denied on ALL packages' {
+        It 'returns $true for no-applicable-installer and access-denied on ALL packages' -Tag Fast {
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335216 | Should -BeTrue   # 0x8A150010 no applicable installer
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -2147024891 | Should -BeTrue   # 0x80070005 E_ACCESSDENIED
         }
 
-        It 'returns $true for portable-class exit codes ONLY with -IsPortable' {
+        It 'returns $true for portable-class exit codes ONLY with -IsPortable' -Tag Fast {
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335150 -IsPortable | Should -BeTrue   # 0x8A150052
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335148 -IsPortable | Should -BeTrue   # 0x8A150054
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335145 -IsPortable | Should -BeTrue   # 0x8A150057
@@ -991,14 +1017,14 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335145 | Should -BeFalse
         }
 
-        It 'returns $false for exit 0, deterministic and generic failures' {
+        It 'returns $false for exit 0, deterministic and generic failures' -Tag Fast {
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 0 | Should -BeFalse
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335209 | Should -BeFalse  # version not found
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode -1978335224 | Should -BeFalse  # download failed
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 | Should -BeFalse            # generic installer failure (e.g. 1603)
         }
 
-        It 'falls back to locale-tolerant no-applicable-installer / access-denied text' {
+        It 'falls back to locale-tolerant no-applicable-installer / access-denied text' -Tag Fast {
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output 'No applicable installer found' | Should -BeTrue
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output '找不到适用的安装程序' | Should -BeTrue
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output 'Access is denied.' | Should -BeTrue
@@ -1006,7 +1032,7 @@ Describe 'Winget.Common: portable type and scope-retry detection (pure functions
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output 'error 0x80070005' | Should -BeTrue
         }
 
-        It 'matches portable hex/text only with -IsPortable and rejects unrelated output' {
+        It 'matches portable hex/text only with -IsPortable and rejects unrelated output' -Tag Fast {
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output 'error 0x8A150052' -IsPortable | Should -BeTrue
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output 'error 0x8A150052' | Should -BeFalse
             Test-OSyncWingetNeedsMachineScopeRetry -ExitCode 1 -Output 'installer returned 1603' -IsPortable | Should -BeFalse
@@ -1035,7 +1061,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $script:Row = { param([string]$Id) return ($Id + ' 1.0.0') }
     }
 
-    It 'classifies user-only / machine-only / both / not-installed from merged probes' {
+    It 'classifies user-only / machine-only / both / not-installed from merged probes' -Tag Fast {
         $r = Get-OSyncWingetInstalledScope -WingetExe 'fake' -PackageId 'pkg.a' `
             -UserQueryResult (& $script:Probe -Output (& $script:Row 'pkg.a')) `
             -MachineQueryResult (& $script:Probe -ExitCode $script:WingetListNoPackagesFoundExitCode)
@@ -1057,7 +1083,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.Status | Should -Be 'not-installed'
     }
 
-    It 'classifies multiple when one scope lists the same exact ID on >1 row' {
+    It 'classifies multiple when one scope lists the same exact ID on >1 row' -Tag Fast {
         $twoRows = "pkg.a 1.0.0`npkg.a 1.0.1"
         $r = Get-OSyncWingetInstalledScope -WingetExe 'fake' -PackageId 'pkg.a' `
             -UserQueryResult (& $script:Probe -Output $twoRows) `
@@ -1070,7 +1096,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.Status | Should -Be 'multiple'
     }
 
-    It 'classifies unknown on timeout or unexpected non-zero exit in EITHER scope' {
+    It 'classifies unknown on timeout or unexpected non-zero exit in EITHER scope' -Tag Fast {
         $r = Get-OSyncWingetInstalledScope -WingetExe 'fake' -PackageId 'pkg.a' `
             -UserQueryResult (& $script:Probe -TimedOut $true) `
             -MachineQueryResult (& $script:Probe -Output (& $script:Row 'pkg.a'))
@@ -1082,7 +1108,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.Status | Should -Be 'unknown'
     }
 
-    It 'does NOT rely on the localized not-found text: exit 0 with no ID row is absent' {
+    It 'does NOT rely on the localized not-found text: exit 0 with no ID row is absent' -Tag Fast {
         # OBSERVED v1.29.380 Chinese output, but a zero row-count is what
         # decides - locale text alone must never drive the classification.
         $r = Get-OSyncWingetInstalledScope -WingetExe 'fake' -PackageId 'pkg.a' `
@@ -1091,7 +1117,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.Status | Should -Be 'not-installed'
     }
 
-    It 'invokes two exact --scope probes against the real runner when no seam is given' {
+    It 'invokes two exact --scope probes against the real runner when no seam is given' -Tag Fast {
         $script:probes = @()
         Mock Invoke-OSyncWingetInstall {
             param($WingetExe, $Arguments, $TimeoutMs)
@@ -1117,7 +1143,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         (($script:probes[1] -join ' ') | Should -BeLike '*--scope machine*')
     }
 
-    It 'uses local installation records when list exits while opening sources offline' {
+    It 'uses local installation records when list exits while opening sources offline' -Tag Fast {
         $script:probes = @()
         Mock Invoke-OSyncWingetInstall {
             param($WingetExe, $Arguments, $TimeoutMs)
@@ -1140,7 +1166,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         Should -Invoke Get-OSyncWingetLocalCatalogScopes -Times 1 -Scope It
     }
 
-    It 'preserves multiple and both classifications from the local catalog fallback' {
+    It 'preserves multiple and both classifications from the local catalog fallback' -Tag Fast {
         Mock Invoke-OSyncWingetInstall {
             return (& $script:Probe -ExitCode -1978335157 -Output 'Failed when opening source(s)')
         }
@@ -1156,7 +1182,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.LocalCatalogFallback | Should -BeTrue
     }
 
-    It 'fails closed when both source-dependent list and the local catalog are unreliable' {
+    It 'fails closed when both source-dependent list and the local catalog are unreliable' -Tag Fast {
         Mock Invoke-OSyncWingetInstall {
             return (& $script:Probe -ExitCode -1978335157 -Output 'Failed when opening source(s)')
         }
@@ -1173,7 +1199,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.LocalCatalogError | Should -Be 'local catalog unavailable'
     }
 
-    It 'counts only exact winget ARP identities and their recorded scopes in the local fallback' {
+    It 'counts only exact winget ARP identities and their recorded scopes in the local fallback' -Tag Fast {
         $entries = @(
             [pscustomobject]@{ WinGetPackageIdentifier = 'pkg.a'; Scope = 'user' },
             [pscustomobject]@{ WinGetPackageIdentifier = 'pkg.a'; Scope = 'machine' },
@@ -1188,7 +1214,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.MachineCount | Should -Be 1
     }
 
-    It 'matches a traditional ARP entry by manifest ProductCode without WinGetPackageIdentifier' {
+    It 'matches a traditional ARP entry by manifest ProductCode without WinGetPackageIdentifier' -Tag Fast {
         $pkgDir = Join-Path $TestDrive 'local-product-code'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures\winget\7zip.7zip\7-Zip_26.02_Machine_X64_wix_zh-CN.yaml') -Destination $pkgDir
@@ -1211,7 +1237,7 @@ Describe 'Winget.Common: installed-scope classifier (two exact list probes)' {
         $r.MachineCount | Should -Be 0
     }
 
-    It 'matches AppsAndFeaturesEntries by exact display identity and rejects lookalikes' {
+    It 'matches AppsAndFeaturesEntries by exact display identity and rejects lookalikes' -Tag Fast {
         $pkgDir = Join-Path $TestDrive 'local-display-identity'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
         $yaml = Join-Path $pkgDir 'contoso.yaml'
@@ -1239,7 +1265,7 @@ Installers:
         $r.MachineCount | Should -Be 0
     }
 
-    It 'fails closed instead of reporting absence when no exact local identity is available' {
+    It 'fails closed instead of reporting absence when no exact local identity is available' -Tag Fast {
         $pkgDir = Join-Path $TestDrive 'local-no-identity'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $pkgDir 'plain.yaml'), @'
@@ -1258,7 +1284,7 @@ Installers:
         $r.Error | Should -BeLike '*absence cannot be inferred*'
     }
 
-    It 'uses PackageFamilyName for MSIX and fails closed when that identity is missing' {
+    It 'uses PackageFamilyName for MSIX and fails closed when that identity is missing' -Tag Fast {
         $pkgDir = Join-Path $TestDrive 'local-msix'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
         $yaml = Join-Path $pkgDir 'msix.yaml'
@@ -1276,7 +1302,7 @@ Installers:
         $r.Error | Should -BeLike '*PackageFamilyName*'
     }
 
-    It 'classifies CRLF-terminated winget list output correctly (row counting is line-based)' {
+    It 'classifies CRLF-terminated winget list output correctly (row counting is line-based)' -Tag Fast {
         # Regression: a (?m)$-anchored regex can never match a CRLF-terminated
         # row, so every installed package used to read as 'absent'.
         $crlfTable = "Name    ID              Version`r`n------------------------------`r`npkg.a 1.0.0`r`n"
@@ -1287,7 +1313,7 @@ Installers:
         $r.User | Should -Be 'present'
     }
 
-    It 'carries per-probe exit codes and timeout flags for actionable unknown diagnostics' {
+    It 'carries per-probe exit codes and timeout flags for actionable unknown diagnostics' -Tag Fast {
         $r = Get-OSyncWingetInstalledScope -WingetExe 'fake' -PackageId 'pkg.a' `
             -UserQueryResult ([pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = '' }) `
             -MachineQueryResult ([pscustomobject]@{ ExitCode = -1; TimedOut = $true; Output = '' })
@@ -1326,7 +1352,7 @@ Describe 'WingetApply: unified elevation executor (sudo --inline boundary)' {
         }
     }
 
-    It 'runs winget DIRECTLY (no sudo) when the process already holds an admin token' {
+    It 'runs winget DIRECTLY (no sudo) when the process already holds an admin token' -Tag Fast {
         & $script:CaptureRunner
         Mock Test-OSyncProcessElevated { return $true }
         $script:fakeRunnerExit = 0
@@ -1343,7 +1369,7 @@ Describe 'WingetApply: unified elevation executor (sudo --inline boundary)' {
         $r.Output | Should -Be 'runner-output'
     }
 
-    It 'bypasses elevation entirely with -NoElevationRequired even when not elevated' {
+    It 'bypasses elevation entirely with -NoElevationRequired even when not elevated' -Tag Fast {
         & $script:CaptureRunner
         Mock Test-OSyncProcessElevated { return $false }
         $script:fakeRunnerExit = 0
@@ -1354,7 +1380,7 @@ Describe 'WingetApply: unified elevation executor (sudo --inline boundary)' {
         ($script:capturedArgs -join ' ') | Should -Not -BeLike '*--inline*'
     }
 
-    It 'REFUSES sudo in a non-interactive non-elevated session and surfaces an actionable error' {
+    It 'REFUSES sudo in a non-interactive non-elevated session and surfaces an actionable error' -Tag Fast {
         & $script:CaptureRunner
         Mock Test-OSyncProcessElevated { return $false }
         $script:fakeRunnerExit = 0
@@ -1372,7 +1398,7 @@ Describe 'WingetApply: unified elevation executor (sudo --inline boundary)' {
         $script:runnerCalls | Should -Be 0
     }
 
-    It 'uses sudo --inline with the absolute winget path when interactive and not elevated' {
+    It 'uses sudo --inline with the absolute winget path when interactive and not elevated' -Tag Fast {
         & $script:CaptureRunner
         Mock Test-OSyncProcessElevated { return $false }
         $script:fakeRunnerExit = -1978334967
@@ -1388,7 +1414,7 @@ Describe 'WingetApply: unified elevation executor (sudo --inline boundary)' {
         $r.ExitCode | Should -Be -1978334967
     }
 
-    It 'propagates a UAC-cancel / sudo failure exit code unchanged' {
+    It 'propagates a UAC-cancel / sudo failure exit code unchanged' -Tag Fast {
         & $script:CaptureRunner
         Mock Test-OSyncProcessElevated { return $false }
         $script:fakeRunnerExit = 1223   # ERROR_CANCELLED (UAC declined)
@@ -1399,7 +1425,7 @@ Describe 'WingetApply: unified elevation executor (sudo --inline boundary)' {
         $r.TimedOut | Should -Be $false
     }
 
-    It 'throws an actionable error when sudo is unavailable in an interactive non-elevated session' {
+    It 'throws an actionable error when sudo is unavailable in an interactive non-elevated session' -Tag Fast {
         & $script:CaptureRunner
         Mock Test-OSyncProcessElevated { return $false }
         Mock Get-Command { return $null } -ParameterFilter { $Name -eq 'sudo' }
@@ -1511,11 +1537,6 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
         Mock Stop-OSyncHttpServer { }
         Mock Test-OSyncProcessElevated { return $true }
-        # Synthetic ARP snapshot so cleanup resolves a product code without
-        # touching the real registry.
-        Mock Get-OSyncWingetUninstallEntries {
-            return @([pscustomobject]@{ Key = '{11111111-2222-3333-4444-555555555555}'; WinGetPackageIdentifier = $script:arpId })
-        }
         Mock Invoke-OSyncWingetInstall {
             $script:calls += ,@($Arguments)
             if ($Arguments[0] -eq 'list') {
@@ -1543,7 +1564,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         $script:arpId = 'synthetic.Portable'
     }
 
-    It 'installs user-first on the first attempt and never retries machine on success' {
+    It 'installs user-first on the first attempt and never retries machine on success' -Tag Fast {
         $work = Join-Path $TestDrive 'work-user-first-ok'
         & $script:WritePortable $work 'synthetic.Portable'
         $script:installQueue = @(0)
@@ -1560,7 +1581,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
     }
 
-    It 'escalates a portable user 0x80070005 to machine WITHOUT cleanup (access-denied is not a portable broken state) and reports ScopeEscalated with both attempts' {
+    It 'escalates a portable user 0x80070005 to machine WITHOUT cleanup (access-denied is not a portable broken state) and reports ScopeEscalated with both attempts' -Tag Fast {
         $work = Join-Path $TestDrive 'work-esc-portable'
         & $script:WritePortable $work 'synthetic.Portable'
         $script:installQueue = @(-2147024891, 0)   # user denies, machine succeeds
@@ -1590,7 +1611,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
     }
 
-    It 'escalates a non-portable no-applicable-installer (0x8A150010) WITHOUT any cleanup' {
+    It 'escalates a non-portable no-applicable-installer (0x8A150010) WITHOUT any cleanup' -Tag Fast {
         $work = Join-Path $TestDrive 'work-esc-nai'
         & $script:WriteWixPkg $work 'np.Pkg'
         $script:installQueue = @(-1978335216, 0)   # no applicable installer, then machine ok
@@ -1606,7 +1627,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 2
     }
 
-    It 'escalates a non-portable access-denied (0x80070005) but does NOT clean up' {
+    It 'escalates a non-portable access-denied (0x80070005) but does NOT clean up' -Tag Fast {
         $work = Join-Path $TestDrive 'work-esc-ad'
         & $script:WriteWixPkg $work 'np.Pkg'
         $script:installQueue = @(-2147024891, 0)
@@ -1620,7 +1641,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
     }
 
-    It 'does NOT escalate a portable-only code (0x8A150052) for a non-portable package' {
+    It 'does NOT escalate a portable-only code (0x8A150052) for a non-portable package' -Tag Fast {
         $work = Join-Path $TestDrive 'work-noesc-np052'
         & $script:WriteWixPkg $work 'np.Pkg'
         $script:installQueue = @(-1978335150)   # PORTABLE_INSTALL_FAILED on a wix package
@@ -1633,7 +1654,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
     }
 
-    It 'does NOT escalate when the manifest declares Scope: user (user-only gate)' {
+    It 'does NOT escalate when the manifest declares Scope: user (user-only gate)' -Tag Fast {
         $work = Join-Path $TestDrive 'work-noesc-userscoped'
         & $script:WriteUserScopedPkg $work 'u.Pkg'
         $script:installQueue = @(-1978335216, 0)
@@ -1647,7 +1668,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'install' })[0] | Should -Contain 'user'
     }
 
-    It 'does NOT escalate an MSIX/AppX package (user-only gate)' {
+    It 'does NOT escalate an MSIX/AppX package (user-only gate)' -Tag Fast {
         $work = Join-Path $TestDrive 'work-noesc-msix'
         & $script:WriteMsixPkg $work 'msix.Pkg'
         $script:installQueue = @(-2147024891, 0)
@@ -1659,7 +1680,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'install' }).Count | Should -Be 1
     }
 
-    It 'does NOT escalate a deterministic failure (version not found) and keeps a single attempt' {
+    It 'does NOT escalate a deterministic failure (version not found) and keeps a single attempt' -Tag Fast {
         $work = Join-Path $TestDrive 'work-noesc-deterministic'
         & $script:WritePortable $work 'synthetic.Portable'
         $script:installQueue = @(-1978335209)   # version not found
@@ -1672,7 +1693,12 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 0
     }
 
-    It 'escalates a portable 0x8A150054 (leftover ARP collision) with cleanup and succeeds' {
+    It 'escalates a portable 0x8A150054 (leftover ARP collision) with cleanup and succeeds' -Tag Fast {
+        # Synthetic ARP snapshot so cleanup resolves a product code without
+        # touching the real registry.
+        Mock Get-OSyncWingetUninstallEntries {
+            return @([pscustomobject]@{ Key = '{11111111-2222-3333-4444-555555555555}'; WinGetPackageIdentifier = $script:arpId })
+        }
         $work = Join-Path $TestDrive 'work-esc-054'
         & $script:WritePortable $work 'synthetic.Portable'
         $script:arpId = 'synthetic.Portable'
@@ -1687,7 +1713,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         @($script:calls | Where-Object { $_[0] -eq 'uninstall' }).Count | Should -Be 1
     }
 
-    It 'records both scope attempts (with exit codes) in the log when user and machine both fail' {
+    It 'records both scope attempts (with exit codes) in the log when user and machine both fail' -Tag Fast {
         $work = Join-Path $TestDrive 'work-esc-both-fail'
         & $script:WritePortable $work 'synthetic.Portable'
         $script:arpId = 'synthetic.Portable'
@@ -1701,12 +1727,26 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         # failed entry via the log JSONL instead.
         $jsonl = Join-Path (Join-Path $cfg.stateDir 'run\logs') ('osync-{0}.jsonl' -f [DateTime]::UtcNow.ToString('yyyyMMdd'))
         $lines = @(Get-Content -LiteralPath $jsonl)
-        $scoped = @($lines | Where-Object { $_ -match 'ScopeAttempts' })
-        $scoped.Count | Should -BeGreaterThan 0
-        ($scoped[-1] -match 'machine' -and $scoped[-1] -match 'user') | Should -BeTrue
+        $failedEvents = @($lines | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $null -ne $_.data -and $_.data.Id -eq 'synthetic.Portable' -and $null -ne $_.data.ScopeAttempts
+        })
+        $failedEvents.Count | Should -Be 1
+        $attempts = @($failedEvents[0].data.ScopeAttempts)
+        $attempts | Should -HaveCount 2
+        $attempts[0].Scope | Should -Be 'user'
+        $attempts[0].ExitCode | Should -Be -2147024891
+        $attempts[1].Scope | Should -Be 'machine'
+        $attempts[1].ExitCode | Should -Be -2147024891
+    }
+}
+
+Describe 'WingetApply: installed product code resolution (pure)' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
     }
 
-    It 'resolves the product code from an injected ARP snapshot and returns $null when absent' {
+    It 'resolves the product code from an injected ARP snapshot and returns $null when absent' -Tag Fast {
         $code = Get-OSyncWingetInstalledProductCode -PackageId 'synthetic.Portable' -UninstallEntries @(
             [pscustomobject]@{ Key = '{AAAA}'; WinGetPackageIdentifier = 'other.pkg' },
             [pscustomobject]@{ Key = '{11111111-2222-3333-4444-555555555555}'; WinGetPackageIdentifier = 'synthetic.Portable' }
@@ -1719,7 +1759,7 @@ Describe 'WingetApply: user-first install + whitelisted machine escalation (mock
         $missing | Should -BeNullOrEmpty
     }
 
-    It 'resolves a product code only from the requested installation scope' {
+    It 'resolves a product code only from the requested installation scope' -Tag Fast {
         $entries = @(
             [pscustomobject]@{ Key = '{USER}'; WinGetPackageIdentifier = 'dual.Scope'; Scope = 'user' },
             [pscustomobject]@{ Key = '{MACHINE}'; WinGetPackageIdentifier = 'dual.Scope'; Scope = 'machine' }
@@ -1778,7 +1818,7 @@ Describe 'WingetApply: scope retry without live installation probes' {
         $script:installQueue = @()
     }
 
-    It 'retries an unrecorded package at machine scope without list, ARP, migration or uninstall probes' {
+    It 'retries an unrecorded package at machine scope without list, ARP, migration or uninstall probes' -Tag Fast {
         $work = Join-Path $TestDrive 'retry-machine'
         & $script:NewWork $work
         $script:installQueue = @(-2147024891, 0)
@@ -1794,7 +1834,7 @@ Describe 'WingetApply: scope retry without live installation probes' {
         @($script:calls | Where-Object { $_[0] -in @('list', 'uninstall') }).Count | Should -Be 0
     }
 
-    It 'keeps the non-interactive elevation refusal actionable without probing installed state' {
+    It 'keeps the non-interactive elevation refusal actionable without probing installed state' -Tag Fast {
         $work = Join-Path $TestDrive 'retry-refused'
         & $script:NewWork $work
         $script:installQueue = @(-2147024891)
@@ -1823,12 +1863,21 @@ Describe 'WingetApply: user-first escalation end-to-end (real executor path + fa
         . (Join-Path $PSScriptRoot '..\src\lib\State.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\WingetApply.ps1')
 
-        # Fake winget: records every command line; uninstall and --scope
-        # machine succeed, --scope user reports 0x8A150052
-        # PORTABLE_INSTALL_FAILED (a portable broken-state error, so the
-        # best-effort cleanup path is exercised end to end).
-        $script:recordFile = Join-Path $TestDrive 'winget-e2e-args.txt'
-        $script:fakeWinget = Join-Path $TestDrive 'fakewinget-e2e.cmd'
+        Mock Resolve-OSyncWingetExePath { return $script:fakeWinget }
+        Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
+        Mock Stop-OSyncHttpServer { }
+        # Elevated token -> the executor runs winget directly (the real
+        # Invoke-OSyncWingetInstall path against the fake winget .cmd).
+        Mock Test-OSyncProcessElevated { return $true }
+    }
+
+    BeforeEach {
+        # Fresh record file + stub per It: uninstall and --scope machine exit 0,
+        # --scope user exits -1978335150 (0x8A150052 PORTABLE_INSTALL_FAILED).
+        $e2eDir = Join-Path $TestDrive ('e2e-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $e2eDir -Force | Out-Null
+        $script:recordFile = Join-Path $e2eDir 'winget-e2e-args.txt'
+        $script:fakeWinget = Join-Path $e2eDir 'fakewinget-e2e.cmd'
         $fake = @"
 @echo off
 echo %* >> "$($script:recordFile)"
@@ -1841,20 +1890,9 @@ if %errorlevel%==0 exit /b 0
 exit /b -1978335150
 "@
         [System.IO.File]::WriteAllText($script:fakeWinget, $fake, [System.Text.Encoding]::ASCII)
-
-        Mock Resolve-OSyncWingetExePath { return $script:fakeWinget }
-        Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
-        Mock Stop-OSyncHttpServer { }
-        # Elevated token -> the executor runs winget directly (the real
-        # Invoke-OSyncWingetInstall path against the fake winget .cmd).
-        Mock Test-OSyncProcessElevated { return $true }
     }
 
-    BeforeEach {
-        Clear-Content -LiteralPath $script:recordFile -Force -ErrorAction SilentlyContinue
-    }
-
-    It 'portable user 0x8A150052 -> cleanup -> machine success: ScopeEscalated, actual machine scope, two logged attempts' {
+    It 'portable user 0x8A150052 -> cleanup -> machine success: ScopeEscalated, actual machine scope, two logged attempts' -Tag Medium {
         $work = Join-Path $TestDrive 'work-e2e-portable'
         $pkgDir = Join-Path $work 'winget\synthetic.Portable'
         New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null

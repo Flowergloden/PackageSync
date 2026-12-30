@@ -17,7 +17,7 @@ BeforeAll {
 }
 
 Describe 'dual-store round-trip' {
-    It 'Save-OSyncState places the SYSTEM store under state\ and the USER store under run\' {
+    It 'Save-OSyncState places the SYSTEM store under state\ and the USER store under run\' -Tag Fast {
         $sd = Join-Path $TestDrive 'rt1'
         $st = Get-OSyncState -Category winget -StateDir $sd
         $st.lastApplied.winget = '20260901T000000Z'
@@ -32,7 +32,7 @@ Describe 'dual-store round-trip' {
         (Test-Path -LiteralPath (Join-Path $sd 'run\user-state.json')) | Should -BeTrue
     }
 
-    It 'round-trips records and lastApplied identical to what was saved' {
+    It 'round-trips records and lastApplied identical to what was saved' -Tag Fast {
         $sd = Join-Path $TestDrive 'rt2'
         $st = Get-OSyncState -Category winget -StateDir $sd
         $st.lastApplied.winget = '20260901T000000Z'
@@ -54,7 +54,7 @@ Describe 'dual-store round-trip' {
         $rt.wingetExePath | Should -BeNullOrEmpty
     }
 
-    It 'a missing store returns the documented empty schema without warnings or files' {
+    It 'a missing store returns the documented empty schema without warnings or files' -Tag Fast {
         $sd = Join-Path $TestDrive 'rt3-missing'
         $w = @()
         $st = Get-OSyncState -Category npm -StateDir $sd -WarningVariable w -WarningAction SilentlyContinue
@@ -67,7 +67,7 @@ Describe 'dual-store round-trip' {
         (Test-Path -LiteralPath (Join-Path $sd 'state\system-state.json')) | Should -BeFalse
     }
 
-    It 'writes UTF-8 with BOM and leaves no temp files behind' {
+    It 'writes UTF-8 with BOM and leaves no temp files behind' -Tag Fast {
         $sd = Join-Path $TestDrive 'rt4'
         $st = Get-OSyncState -Category winget -StateDir $sd
         $st.winget['A.B'] = [ordered]@{ version = '1.0'; sha256 = 'CC' }
@@ -82,30 +82,30 @@ Describe 'dual-store round-trip' {
 }
 
 Describe 'Test-OSyncCategoryNewer' {
-    It 'returns true when lastApplied is null (category never applied)' {
+    It 'returns true when lastApplied is null (category never applied)' -Tag Fast {
         $sd = Join-Path $TestDrive 'nc1'
         Test-OSyncCategoryNewer -Category pip -ExportedAtUtc '20260901T000000Z' -StateDir $sd | Should -BeTrue
     }
 
-    It 'returns true when exportedAtUtc is later than lastApplied' {
+    It 'returns true when exportedAtUtc is later than lastApplied' -Tag Fast {
         $sd = Join-Path $TestDrive 'nc2'
         $null = Set-OSyncLastApplied -Category winget -ExportedAtUtc '20260901T000000Z' -StateDir $sd
         Test-OSyncCategoryNewer -Category winget -ExportedAtUtc '20260902T000000Z' -StateDir $sd | Should -BeTrue
     }
 
-    It 'returns false when exportedAtUtc equals lastApplied' {
+    It 'returns false when exportedAtUtc equals lastApplied' -Tag Fast {
         $sd = Join-Path $TestDrive 'nc3'
         $null = Set-OSyncLastApplied -Category winget -ExportedAtUtc '20260902T000000Z' -StateDir $sd
         Test-OSyncCategoryNewer -Category winget -ExportedAtUtc '20260902T000000Z' -StateDir $sd | Should -BeFalse
     }
 
-    It 'returns false when exportedAtUtc is earlier than lastApplied' {
+    It 'returns false when exportedAtUtc is earlier than lastApplied' -Tag Fast {
         $sd = Join-Path $TestDrive 'nc4'
         $null = Set-OSyncLastApplied -Category winget -ExportedAtUtc '20260902T000000Z' -StateDir $sd
         Test-OSyncCategoryNewer -Category winget -ExportedAtUtc '20260901T000000Z' -StateDir $sd | Should -BeFalse
     }
 
-    It 'covers the USER store (dotfiles) the same way' {
+    It 'covers the USER store (dotfiles) the same way' -Tag Fast {
         $sd = Join-Path $TestDrive 'nc5'
         Test-OSyncCategoryNewer -Category dotfiles -ExportedAtUtc '20260901T000000Z' -StateDir $sd | Should -BeTrue
         $null = Set-OSyncLastApplied -Category dotfiles -ExportedAtUtc '20260903T000000Z' -StateDir $sd
@@ -113,7 +113,7 @@ Describe 'Test-OSyncCategoryNewer' {
         Test-OSyncCategoryNewer -Category dotfiles -ExportedAtUtc '20260904T000000Z' -StateDir $sd | Should -BeTrue
     }
 
-    It 'throws on a malformed ExportedAtUtc format' {
+    It 'throws on a malformed ExportedAtUtc format' -Tag Fast {
         $sd = Join-Path $TestDrive 'nc6'
         { Test-OSyncCategoryNewer -Category winget -ExportedAtUtc '2026-09-01T00:00:00Z' -StateDir $sd } |
             Should -Throw -ExpectedMessage "*yyyyMMddTHHmmssZ*"
@@ -123,7 +123,7 @@ Describe 'Test-OSyncCategoryNewer' {
 }
 
 Describe 'Add-OSyncStateRecord' {
-    It 'records into the correct category tables of the SYSTEM store and persists' {
+    It 'records into the correct category tables of the SYSTEM store and persists' -Tag Fast {
         $sd = Join-Path $TestDrive 'ar1'
         Add-OSyncStateRecord -Category winget -Name '7zip.7zip' -Version '26.02' -Sha256 'DEADBEEF' -StateDir $sd | Out-Null
         Add-OSyncStateRecord -Category npm -Name 'is-odd' -Version '3.0.1' -Sha256 'CAFE' -StateDir $sd | Out-Null
@@ -139,7 +139,7 @@ Describe 'Add-OSyncStateRecord' {
         $st.lastApplied.winget | Should -BeNullOrEmpty
     }
 
-    It 'writes dotfiles records to the USER store only' {
+    It 'writes dotfiles records to the USER store only' -Tag Fast {
         $sd = Join-Path $TestDrive 'ar2'
         Add-OSyncStateRecord -Category dotfiles -Name 'bashrc' -Version '' -Sha256 '1111' -StateDir $sd | Out-Null
 
@@ -152,7 +152,7 @@ Describe 'Add-OSyncStateRecord' {
         (Test-Path -LiteralPath (Join-Path $sd 'state\system-state.json')) | Should -BeFalse
     }
 
-    It 'records the OPTIONAL actual scope for winget packages and omits the key when absent' {
+    It 'records the OPTIONAL actual scope for winget packages and omits the key when absent' -Tag Fast {
         $sd = Join-Path $TestDrive 'ar-scope'
         Add-OSyncStateRecord -Category winget -Name 'esc.pkg' -Version '1.0.0' -Sha256 'AAAA' -Scope 'machine' -StateDir $sd | Out-Null
         Add-OSyncStateRecord -Category winget -Name 'plain.pkg' -Version '2.0.0' -Sha256 'BBBB' -StateDir $sd | Out-Null
@@ -164,14 +164,14 @@ Describe 'Add-OSyncStateRecord' {
         $st.winget['plain.pkg'].version | Should -Be '2.0.0'
     }
 
-    It 'keeps parsing OLD records that lack the scope field (pre-migration compatibility)' {
+    It 'parses legacy records without scope and coexists with scoped records' -Tag Fast {
         $sd = Join-Path $TestDrive 'ar-legacy'
-        Add-OSyncStateRecord -Category winget -Name 'old.pkg' -Version '1.0.0' -Sha256 'CCCC' -StateDir $sd | Out-Null
-        # Simulate a record written by an older tool version: no scope key.
-        $sysFile = Join-Path $sd 'state\system-state.json'
-        $raw = [System.IO.File]::ReadAllText($sysFile)
-        $raw = $raw -replace '"old\.pkg":\{\s*"version":"1\.0\.0",\s*"sha256":"CCCC"\s*\}', '"old.pkg":{"version":"1.0.0","sha256":"CCCC"}'
-        [System.IO.File]::WriteAllText($sysFile, $raw, (New-Object System.Text.UTF8Encoding($true)))
+        $sysDir = Join-Path $sd 'state'
+        New-Item -ItemType Directory -Path $sysDir -Force | Out-Null
+        # Simulate a store written by an older tool version: no scope key anywhere.
+        $sysFile = Join-Path $sysDir 'system-state.json'
+        $legacyJson = '{"schemaVersion":1,"bootstrapped":false,"wingetExePath":null,"lastApplied":{"winget":null,"pip":null,"npm":null},"winget":{"old.pkg":{"version":"1.0.0","sha256":"CCCC"}},"pip":{},"npm":{}}'
+        [System.IO.File]::WriteAllText($sysFile, $legacyJson, (New-Object System.Text.UTF8Encoding($true)))
 
         $st = Get-OSyncState -Category winget -StateDir $sd
         $st.winget['old.pkg'].version | Should -Be '1.0.0'
@@ -187,7 +187,7 @@ Describe 'Add-OSyncStateRecord' {
 }
 
 Describe 'corruption handling' {
-    It 'quarantines a corrupt SYSTEM store, rebuilds an empty state and warns' {
+    It 'quarantines a corrupt SYSTEM store, rebuilds an empty state and warns' -Tag Fast {
         $sd = Join-Path $TestDrive 'cor1'
         $sysDir = Join-Path $sd 'state'
         New-Item -ItemType Directory -Path $sysDir -Force | Out-Null
@@ -206,7 +206,7 @@ Describe 'corruption handling' {
         ($w -join '') | Should -Match '\.bak'
     }
 
-    It 'quarantines a corrupt USER store the same way' {
+    It 'quarantines a corrupt USER store the same way' -Tag Fast {
         $sd = Join-Path $TestDrive 'cor2'
         $runDir = Join-Path $sd 'run'
         New-Item -ItemType Directory -Path $runDir -Force | Out-Null
@@ -224,7 +224,7 @@ Describe 'corruption handling' {
         @($w).Count | Should -Be 1
     }
 
-    It 'treats valid-JSON but wrong-schema stores as corrupt (both stores)' {
+    It 'treats valid-JSON but wrong-schema stores as corrupt (both stores)' -Tag Fast {
         $sd = Join-Path $TestDrive 'cor3'
         $sysDir = Join-Path $sd 'state'
         $runDir = Join-Path $sd 'run'
@@ -242,7 +242,7 @@ Describe 'corruption handling' {
         (Test-Path -LiteralPath (Join-Path $runDir 'user-state.json.bak')) | Should -BeTrue
     }
 
-    It 'recovers cleanly: after quarantine a Save writes a fresh valid store' {
+    It 'recovers cleanly: after quarantine a Save writes a fresh valid store' -Tag Fast {
         $sd = Join-Path $TestDrive 'cor4'
         $sysDir = Join-Path $sd 'state'
         New-Item -ItemType Directory -Path $sysDir -Force | Out-Null
@@ -259,7 +259,7 @@ Describe 'corruption handling' {
 }
 
 Describe 'config parameter set' {
-    It 'uses config.stateDir when -Config is passed instead of -StateDir' {
+    It 'uses config.stateDir when -Config is passed instead of -StateDir' -Tag Fast {
         $sd = Join-Path $TestDrive 'cfg1'
         $cfg = [pscustomobject]@{ stateDir = $sd }
 

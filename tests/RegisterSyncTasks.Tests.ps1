@@ -32,7 +32,33 @@ Describe 'Register-SyncTasks -Role B (packages principal + non-interactive)' {
             param($Execute, $Argument, $WorkingDirectory)
             return [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory }
         }
-        function New-ScheduledTaskTrigger { return [pscustomobject]@{ StartBoundary = 'mocked' } }
+        function New-ScheduledTaskTrigger {
+            param(
+                [switch]$AtStartup,
+                [switch]$AtLogOn,
+                [switch]$Once,
+                [switch]$Daily,
+                $At,
+                $User,
+                $RepetitionInterval,
+                $RepetitionDuration
+            )
+            $boundary = $null
+            if ($null -ne $At) {
+                $boundary = ([datetime]$At).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
+            }
+            return [pscustomobject]@{
+                AtStartup          = [bool]$AtStartup
+                AtLogOn            = [bool]$AtLogOn
+                Once               = [bool]$Once
+                Daily              = [bool]$Daily
+                At                 = $At
+                User               = $User
+                StartBoundary      = $boundary
+                RepetitionInterval = $RepetitionInterval
+                RepetitionDuration = $RepetitionDuration
+            }
+        }
         function New-ScheduledTaskPrincipal {
             param($UserId, $LogonType, $RunLevel)
             return [pscustomobject]@{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel }
@@ -60,7 +86,7 @@ Describe 'Register-SyncTasks -Role B (packages principal + non-interactive)' {
         }
     }
 
-    It 'default registration uses the admin User (S4U / Highest) and pins -Category + -NonInteractive' {
+    It 'default registration uses the admin User (S4U / Highest) and pins -Category + -NonInteractive' -Tag Fast {
         $script:registered = @{}
         . $script:scriptPath -Role B -ConfigPath $script:cfgPath -Tasks Packages
 
@@ -73,11 +99,19 @@ Describe 'Register-SyncTasks -Role B (packages principal + non-interactive)' {
         # Action: packages categories + explicit non-interactive apply.
         $pkg.Action.Arguments | Should -BeLike '*"-Category" "winget,pip,npm"*'
         $pkg.Action.Arguments | Should -BeLike '*"-NonInteractive"*'
-        # AtStartup + 4-hourly anchors.
+        # AtStartup + 4-hourly anchors (00:00 default anchor, 4 h repetition).
         $pkg.Triggers.Count | Should -Be 2
+        $startupTriggers = @($pkg.Triggers | Where-Object { $_.AtStartup })
+        $startupTriggers.Count | Should -Be 1
+        $repeatTriggers = @($pkg.Triggers | Where-Object { $_.Once })
+        $repeatTriggers.Count | Should -Be 1
+        $repeatTriggers[0].AtStartup | Should -Be $false
+        ([datetime]$repeatTriggers[0].At).TimeOfDay | Should -Be ([TimeSpan]::Zero)
+        $repeatTriggers[0].RepetitionInterval | Should -Be (New-TimeSpan -Hours 4)
+        $repeatTriggers[0].RepetitionDuration | Should -Be (New-TimeSpan -Days 3650)
     }
 
-    It 'explicit -PackagesTaskPrincipal SYSTEM keeps ServiceAccount / Highest' {
+    It 'explicit -PackagesTaskPrincipal SYSTEM keeps ServiceAccount / Highest' -Tag Fast {
         $script:registered = @{}
         . $script:scriptPath -Role B -ConfigPath $script:cfgPath -Tasks Packages -PackagesTaskPrincipal SYSTEM
 

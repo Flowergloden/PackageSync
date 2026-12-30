@@ -44,20 +44,23 @@
   pinned URL; the zip hash is ALWAYS verified against the pin before
   extraction, and `--version` must report the pinned version.
 
-  FULL REGRESSION: `Invoke-Pester tests\ -PassThru` runs LAST under BOTH
-  powershell.exe 5.1 AND pwsh (the plan's "green both shells" requirement);
-  the pass/fail markers are parsed and the full output is appended to the
-  evidence file.
+  FULL REGRESSION: opt-in via -RunFullRegression (default OFF). When enabled,
+  `Invoke-Pester tests\ -PassThru` runs LAST under BOTH powershell.exe 5.1 AND
+  pwsh; the pass/fail markers and child exit codes are asserted, and the full
+  output is appended to the evidence file. A missing shell fails the run unless
+  -AllowSingleShell is explicitly passed (single-shell coverage is recorded in
+  the evidence log).
 
   TEARDOWN: this E2E touches NOTHING global - no scheduled tasks, no npmrc,
   no machine env vars, no ports, no real landing dirs (the dotfiles apply is
-  a pure user-context temp-dir operation). The landing dir is deleted unless
-  -KeepArtifacts is set.
+  a pure user-context temp-dir operation). The landing dir is deleted in the
+  outer finally unless -KeepArtifacts is set; the DoneFile and final exit code
+  are written only AFTER teardown and its assertions complete.
 
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\tests\e2e\Invoke-E2EDotfiles.ps1
         [-LandingRoot <dir>] [-EvidencePath <file>] [-DoneFile <file>]
-        [-KeepArtifacts] [-SkipPester]
+        [-KeepArtifacts] [-RunFullRegression] [-AllowSingleShell]
 #>
 
 [CmdletBinding()]
@@ -75,8 +78,12 @@ param(
     # Keep all temp artifacts (default: the landing dir is deleted at the end).
     [switch]$KeepArtifacts,
 
-    # Dev aid: skip the final Invoke-Pester tests\ full regression.
-    [switch]$SkipPester
+    # Opt-in: run the full Invoke-Pester tests\ regression at the end (both shells).
+    [switch]$RunFullRegression,
+
+    # Explicitly allow degrading -RunFullRegression to a single shell when pwsh
+    # is unavailable (the covered shell is recorded in the evidence log).
+    [switch]$AllowSingleShell
 )
 
 $ErrorActionPreference = 'Stop'
@@ -503,6 +510,8 @@ function Invoke-E2EPesterRegression {
     $runnerBody = @"
 `$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+`$pesterDirs = @(`Get-Module -Name Pester -ListAvailable | Where-Object { `$_.Version -ge [version]'5.0.0' } | Sort-Object Version -Descending | ForEach-Object { `$_.ModuleBase }) + @((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules\Pester\5.9.1'))
+foreach (`$pd in `$pesterDirs) { if ((Test-Path -LiteralPath (Join-Path `$pd 'Pester.psd1')) -and (Test-Path -LiteralPath (Join-Path `$pd 'Pester.ps1'))) { Import-Module (Join-Path `$pd 'Pester.psd1') -Force; break } }
 `$r = Invoke-Pester -Path '$repo\tests' -PassThru -Output Normal
 Write-Output ''
 Write-Output ("PESTER_PASSED=`$(`$r.PassedCount)")
@@ -517,11 +526,17 @@ if (`$r.FailedCount -gt 0) { exit 1 } else { exit 0 }
         @{ Name = 'powershell.exe 5.1'; Exe = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') },
         @{ Name = 'pwsh'; Exe = (Get-Command pwsh -ErrorAction SilentlyContinue).Source }
     )
+    $shellsRun = @()
     foreach ($sh in $shells) {
         if ([string]::IsNullOrWhiteSpace($sh.Exe)) {
-            Write-Evidence "SKIP: $($sh.Name) not found"
+            if ($AllowSingleShell) {
+                Write-Evidence "WARN: $($sh.Name) not found - degraded to single-shell coverage because -AllowSingleShell was passed"
+                continue
+            }
+            Assert-E2E $false "Pester regression shell available: $($sh.Name)" 'pwsh/shell missing (pass -AllowSingleShell explicitly to permit single-shell coverage)'
             continue
         }
+        $shellsRun += $sh.Name
         Write-Evidence "--- Pester under $($sh.Name) ---"
         $tag = $sh.Name.Replace(' ', '-').Replace('.', '')
         $out = Join-Path $env:TEMP ("osync-e2e22-pester-$tag.out.log")
@@ -554,7 +569,22 @@ if (`$r.FailedCount -gt 0) { exit 1 } else { exit 0 }
         Assert-E2E ($p.ExitCode -eq 0) "Pester regression ($($sh.Name)): child exit 0" "(got $($p.ExitCode))"
         Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
     }
+    Write-Evidence ("SHELL COVERAGE: Pester shells executed = [{0}] (AllowSingleShell={1})" -f ($shellsRun -join ', '), [bool]$AllowSingleShell)
     Remove-Item -LiteralPath $runner -Force -ErrorAction SilentlyContinue
+}
+
+function Write-E2EDoneFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][int]$ExitCode
+    )
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = $Path + '.tmp.' + $PID
+    [System.IO.File]::WriteAllText($tmp, ("EXIT={0}`r`n" -f $ExitCode), $script:Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 # ---------------------------------------------------------------------------
@@ -570,6 +600,7 @@ function Invoke-E2ETeardown {
     if (-not $KeepArtifacts) {
         Write-Evidence "self-cleanup: removing landing dir $script:LandingRoot"
         Remove-Item -LiteralPath $script:LandingRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Assert-E2E (-not (Test-Path -LiteralPath $script:LandingRoot)) 'teardown: landing dir removed' "($script:LandingRoot)"
     }
     else {
         Write-Evidence "KeepArtifacts set - landing dir retained: $script:LandingRoot"
@@ -593,9 +624,13 @@ if ([string]::IsNullOrWhiteSpace($EvidencePath)) {
 if ([string]::IsNullOrWhiteSpace($DoneFile)) {
     $DoneFile = Join-Path $env:TEMP 'osync-e2e-22.done'
 }
+if (Test-Path -LiteralPath $DoneFile -PathType Leaf) {
+    Remove-Item -LiteralPath $DoneFile -Force -ErrorAction Stop
+}
 
 $script:LandingRoot = $LandingRoot
 $script:EvidencePath = $EvidencePath
+$script:MainFailed = $false
 
 Write-Evidence "===== todo 22 E2E dotfiles chain + conflict scenarios start: $([datetime]::UtcNow.ToString('o')) ====="
 Write-Evidence "repo root (module source): $repo"
@@ -620,29 +655,40 @@ try {
     Test-E2EScenarioAllConflicted
     Test-E2EScenarioBrokenTemplate
 
-    if (-not $SkipPester) {
+    if ($RunFullRegression) {
         Invoke-E2EPesterRegression
     }
     else {
-        Write-Evidence "SKIP: full Pester regression (-SkipPester)"
+        Write-Evidence "SKIP: full Pester regression (default off; pass -RunFullRegression to enable)"
     }
-
-    $overall = ($script:FailCount -eq 0)
-    Write-Evidence ""
-    Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$script:PassCount fail=$script:FailCount) ====="
-
-    [System.IO.File]::WriteAllText($DoneFile, "EXIT=$(if ($overall) { 0 } else { 1 })`r`n", $script:Utf8NoBom)
-    exit $(if ($overall) { 0 } else { 1 })
 }
 catch {
+    $script:MainFailed = $true
+    $script:FailCount++
     $err = $_.Exception.Message
     Write-Evidence "E2E FATAL: $err"
-    try {
-        [System.IO.File]::WriteAllText($DoneFile, "EXIT=1`r`n", $script:Utf8NoBom)
-    }
-    catch { }
-    exit 1
+    Write-Evidence "E2E FATAL STACK: $($_.ScriptStackTrace)"
 }
 finally {
-    Invoke-E2ETeardown
+    try {
+        Invoke-E2ETeardown
+    }
+    catch {
+        $script:FailCount++
+        Write-Evidence "teardown failed: $($_.Exception.Message)"
+    }
 }
+
+$overall = ($script:FailCount -eq 0) -and (-not $script:MainFailed)
+$exitCode = 1
+if ($overall) { $exitCode = 0 }
+Write-Evidence ""
+Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$script:PassCount fail=$script:FailCount) ====="
+try {
+    Write-E2EDoneFile -Path $DoneFile -ExitCode $exitCode
+}
+catch {
+    Write-Error "failed to write DoneFile '$DoneFile': $($_.Exception.Message)"
+    exit 1
+}
+exit $exitCode

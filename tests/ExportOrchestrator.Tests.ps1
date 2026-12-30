@@ -195,11 +195,11 @@ Describe 'ExportOrchestrator' {
         # Pre-flight resolvers: fake success by default (per-test overrides below).
         Mock Resolve-OSyncPython { return 'C:\fake\python.exe' }
         Mock Resolve-OSyncWingetExePath { return 'C:\fake\winget.exe' }
-        Mock Get-OSyncLatestWingetVersion { return '24.19.1' }
+        Mock Get-Command { [pscustomobject]@{ Name = $Name; Source = "C:\fake\$Name" } } -ParameterFilter { $Name -in @('node', 'npm') }
     }
 
     Context 'automatic manifest refresh before export' {
-        It 'refreshes all inputs before any exporter and consumes new pins (Quiet=<Silent>)' -ForEach @(@{ Silent = $false }, @{ Silent = $true }) {
+        It 'refreshes all inputs before any exporter and consumes new pins (Quiet=<Silent>)' -Tag 'Fast' -ForEach @(@{ Silent = $false }, @{ Silent = $true }) {
             $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
             New-OTestRepo -ToolRoot $root
             $cfg = New-OTestConfigFile -ToolRoot $root -RepoRoot (Join-Path $root 'out') -StagingRoot (Join-Path $root 'staging')
@@ -208,6 +208,7 @@ Describe 'ExportOrchestrator' {
             }
             Mock Get-OSyncInstalledPip { @([pscustomobject]@{ Name = 'six'; Version = '1.18.0' }) }
             Mock Get-OSyncInstalledNpm { @([pscustomobject]@{ Name = 'is-odd'; Version = '3.0.2' }) }
+            Mock Get-OSyncLatestWingetVersion { return '24.19.1' }
             Mock Invoke-OSyncManifestRefresh {
                 param($Config, $Category)
                 $script:CallLog += "refresh-$Category"
@@ -215,14 +216,24 @@ Describe 'ExportOrchestrator' {
             }
             $report = Invoke-OSyncExport -ConfigPath $cfg -Quiet:$Silent
             $report.success | Should -BeTrue
-            $script:CallLog | Should -Be @('refresh-winget', 'refresh-pip', 'refresh-npm', 'refresh-runtime', 'winget', 'pip', 'npm', 'dotfiles', 'runtime')
+            $expectedCalls = @('refresh-winget', 'refresh-pip', 'refresh-npm', 'refresh-runtime', 'winget', 'pip', 'npm', 'dotfiles', 'runtime')
+            $script:CallLog.Count | Should -Be $expectedCalls.Count
+            @($script:CallLog | Sort-Object) | Should -Be @($expectedCalls | Sort-Object)
+            $lastRefreshIdx = -1
+            $firstExportIdx = $script:CallLog.Count
+            for ($i = 0; $i -lt $script:CallLog.Count; $i++) {
+                if ($script:CallLog[$i] -like 'refresh-*') { $lastRefreshIdx = $i }
+                elseif ($firstExportIdx -eq $script:CallLog.Count) { $firstExportIdx = $i }
+            }
+            $lastRefreshIdx | Should -BeGreaterOrEqual 0
+            $lastRefreshIdx | Should -BeLessThan $firstExportIdx
             Should -Invoke Export-OSyncWinget -Times 1 -Exactly -ParameterFilter { $ParsedList[0].Version -eq '26.03' }
             (Get-Content (Join-Path $root 'manifests\requirements.txt') -Raw) | Should -Match 'six==1.18.0'
             (Get-Content (Join-Path $root 'manifests\npm-packages.txt') -Raw) | Should -Match 'is-odd@3.0.2'
             (Get-Content (Join-Path $root 'manifests\runtime-winget.txt') -Raw) | Should -Match 'Python.Python.3.12@3.12.11'
         }
 
-        It 'isolates a <FailedKind> refresh failure and prevents publishing stale inputs' -ForEach @(@{ FailedKind = 'pip' }, @{ FailedKind = 'runtime' }) {
+        It 'isolates a <FailedKind> refresh failure and prevents publishing stale inputs' -Tag 'Fast' -ForEach @(@{ FailedKind = 'pip' }, @{ FailedKind = 'runtime' }) {
             $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
             New-OTestRepo -ToolRoot $root
             $cfg = New-OTestConfigFile -ToolRoot $root -RepoRoot (Join-Path $root 'out') -StagingRoot (Join-Path $root 'staging')
@@ -241,7 +252,7 @@ Describe 'ExportOrchestrator' {
             Test-Path (Join-Path $root 'out\index.json') | Should -BeFalse
         }
 
-        It 'refreshes only the selected categories and leaves reused runtime unchanged' {
+        It 'refreshes only the selected categories and leaves reused runtime unchanged' -Tag 'Medium' {
             $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
             New-OTestRepo -ToolRoot $root
             $out = Join-Path $root 'out'
@@ -254,12 +265,20 @@ Describe 'ExportOrchestrator' {
         }
     }
     Context 'happy path - full export -> integrity -> publish' {
-        It 'exports all categories in order, publishes, and index.json is the newest file in repoRoot' {
+        It 'exports all enabled categories, publishes, and writes formal index.json last' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo'
             $stagingRoot = Join-Path $TestDrive 'staging'
             $toolRoot = Join-Path $TestDrive 'tool'
             New-OTestRepo -ToolRoot $toolRoot
             $cfg = New-OTestConfigFile -ToolRoot $toolRoot -RepoRoot $repoRoot -StagingRoot $stagingRoot
+
+            $script:WriteRcPaths = @()
+            $script:RealWriteRcTextFile = ${function:Write-RcTextFile}
+            Mock Write-RcTextFile {
+                param($Path, $Text)
+                & $script:RealWriteRcTextFile -Path $Path -Text $Text
+                $script:WriteRcPaths += $Path
+            }
 
             $report = Invoke-OSyncExport -ConfigPath $cfg -Category 'winget,pip,npm,dotfiles'
 
@@ -268,8 +287,9 @@ Describe 'ExportOrchestrator' {
             @($report).Count | Should -Be 1
             $report.GetType().Name | Should -Be 'PSCustomObject'
 
-            # call order: winget -> pip -> npm -> dotfiles -> runtime
-            $script:CallLog | Should -Be @('winget', 'pip', 'npm', 'dotfiles', 'runtime')
+            # exported set is complete (sibling export order is not pinned)
+            @($script:CallLog | Sort-Object) | Should -Be @(@('winget', 'pip', 'npm', 'dotfiles', 'runtime') | Sort-Object)
+            $script:CallLog.Count | Should -Be 5
 
             # staging: generation dir named like the index exportedAtUtc
             $report.success | Should -Be $true
@@ -285,32 +305,34 @@ Describe 'ExportOrchestrator' {
             Test-Path -LiteralPath (Join-Path $report.stagingDir 'index.json') | Should -Be $true
             Test-Path -LiteralPath (Join-Path $report.stagingDir 'export-report.json') | Should -Be $true
 
-            # index.json written AFTER every files.json (last index artifact)
-            $indexMtime = (Get-Item -LiteralPath (Join-Path $report.stagingDir 'index.json')).LastWriteTimeUtc
-            foreach ($f in @(Get-ChildItem -LiteralPath $report.stagingDir -Recurse -Filter 'files.json' -File)) {
-                $f.LastWriteTimeUtc | Should -BeLessOrEqual $indexMtime
-            }
-
             # publish: all category dirs + index.json in repoRoot
             foreach ($cat in @('winget', 'pip', 'npm', 'dotfiles', 'runtime')) {
                 Test-Path -LiteralPath (Join-Path $repoRoot "$cat\files.json") | Should -Be $true
             }
             Test-Path -LiteralPath (Join-Path $repoRoot 'index.json') | Should -Be $true
 
-            # index.json is the NEWEST file in repoRoot (copied last). The
-            # repo payload = category dirs + index.json; the operational
-            # logs dir (role A -> <repoRoot>\logs, written by Write-OSyncLog
-            # after the publish) is out of the repo contract scope.
-            $newest = Get-ChildItem -LiteralPath $repoRoot -Recurse -File |
-                Where-Object { $_.FullName -notmatch '\\logs\\' } |
-                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-            $newest.Name | Should -Be 'index.json'
+            # write-event order via Write-RcTextFile: staging index.json after
+            # every staging files.json, and formal repo index.json is the last
+            # Write-RcTextFile target of the run (publish writes payloads via
+            # Copy-Item and index.json via Write-RcTextFile last).
+            $stagingIndex = Join-Path $report.stagingDir 'index.json'
+            $stagingIndexPos = [System.Array]::LastIndexOf($script:WriteRcPaths, $stagingIndex)
+            $stagingIndexPos | Should -BeGreaterOrEqual 0
+            foreach ($cat in @('winget', 'pip', 'npm', 'dotfiles', 'runtime')) {
+                $stagingFilesJson = Join-Path $report.stagingDir "$cat\files.json"
+                $filesPos = [System.Array]::IndexOf($script:WriteRcPaths, $stagingFilesJson)
+                $filesPos | Should -BeGreaterOrEqual 0
+                $filesPos | Should -BeLessThan $stagingIndexPos
+            }
+            $repoIndex = Join-Path $repoRoot 'index.json'
+            $script:WriteRcPaths[$script:WriteRcPaths.Count - 1] | Should -Be $repoIndex
+            [System.Array]::LastIndexOf($script:WriteRcPaths, $repoIndex) | Should -BeGreaterThan $stagingIndexPos
 
             # integrity reported OK
             $report.integrity.overall | Should -Be 'OK'
         }
 
-        It 'keeps only the newest 3 staging generations and never touches .verdaccio-a' {
+        It 'keeps only the newest 3 staging generations and never touches .verdaccio-a' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo2'
             $stagingRoot = Join-Path $TestDrive 'staging2'
             $toolRoot = Join-Path $TestDrive 'tool2'
@@ -341,7 +363,7 @@ Describe 'ExportOrchestrator' {
     }
 
     Context 'failure isolation and gates' {
-        It 'a failing category does not block the others, and publish is aborted' {
+        It 'a failing category does not block the others, and publish is aborted' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo3'
             $stagingRoot = Join-Path $TestDrive 'staging3'
             $toolRoot = Join-Path $TestDrive 'tool3'
@@ -369,20 +391,28 @@ Describe 'ExportOrchestrator' {
             Test-Path -LiteralPath (Join-Path $repoRoot 'winget') | Should -Be $false
         }
 
-        It 'integrity gate: an Incomplete staging repo aborts the publish' {
+        It 'integrity gate: an Incomplete staging repo aborts the publish' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo4'
             $stagingRoot = Join-Path $TestDrive 'staging4'
             $toolRoot = Join-Path $TestDrive 'tool4'
             New-OTestRepo -ToolRoot $toolRoot
             $cfg = New-OTestConfigFile -ToolRoot $toolRoot -RepoRoot $repoRoot -StagingRoot $stagingRoot
 
-            Mock Test-OSyncRepoIntegrity {
-                return [pscustomobject]@{ Overall = 'Incomplete'; Categories = @{} }
+            # Remove a manifested payload after Publish-OSyncIndex wrote
+            # index.json so the REAL Test-OSyncRepoIntegrity finds it missing.
+            $script:RealPublishIndex = ${function:Publish-OSyncIndex}
+            Mock Publish-OSyncIndex {
+                param($StagingDir)
+                $idx = & $script:RealPublishIndex -StagingDir $StagingDir
+                Remove-Item -LiteralPath (Join-Path $StagingDir 'winget\packages.txt') -Force
+                return $idx
             }
 
             $report = Invoke-OSyncExport -ConfigPath $cfg -Category 'winget,pip,npm,dotfiles'
 
             $report.integrity.overall | Should -Be 'Incomplete'
+            $report.integrity.categories.winget.Status | Should -Be 'Incomplete'
+            $report.failedCategories.Count | Should -Be 0
             $report.published | Should -Be $false
             $report.success | Should -Be $false
             Test-Path -LiteralPath (Join-Path $repoRoot 'index.json') | Should -Be $false
@@ -391,7 +421,7 @@ Describe 'ExportOrchestrator' {
     }
 
     Context 'category selection' {
-        It 'disabled categories are not exported and get no index key' {
+        It 'disabled categories are not exported and get no index key' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo5'
             $stagingRoot = Join-Path $TestDrive 'staging5'
             $toolRoot = Join-Path $TestDrive 'tool5'
@@ -401,7 +431,8 @@ Describe 'ExportOrchestrator' {
             $report = Invoke-OSyncExport -ConfigPath $cfg -Category 'winget,pip,npm,dotfiles'
 
             $report.success | Should -Be $true
-            $script:CallLog | Should -Be @('winget', 'pip', 'dotfiles', 'runtime')
+            @($script:CallLog | Sort-Object) | Should -Be @(@('winget', 'pip', 'dotfiles', 'runtime') | Sort-Object)
+            $script:CallLog.Count | Should -Be 4
             $script:CallLog | Should -Not -Contain 'npm'
 
             # index.json in repoRoot has no npm key
@@ -414,7 +445,7 @@ Describe 'ExportOrchestrator' {
             Test-Path -LiteralPath (Join-Path $repoRoot 'npm') | Should -Be $false
         }
 
-        It '-Category filters which categories run (runtime still runs)' {
+        It '-Category filters which categories run (runtime still runs)' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo6'
             $stagingRoot = Join-Path $TestDrive 'staging6'
             $toolRoot = Join-Path $TestDrive 'tool6'
@@ -424,12 +455,13 @@ Describe 'ExportOrchestrator' {
             $report = Invoke-OSyncExport -ConfigPath $cfg -Category 'pip'
 
             $report.success | Should -Be $true
-            $script:CallLog | Should -Be @('pip', 'runtime')
+            @($script:CallLog | Sort-Object) | Should -Be @('pip', 'runtime')
+            $script:CallLog.Count | Should -Be 2
             Test-Path -LiteralPath (Join-Path $repoRoot 'pip') | Should -Be $true
             Test-Path -LiteralPath (Join-Path $repoRoot 'winget') | Should -Be $false
         }
 
-        It 'no categories enabled: reports success without any staging work' {
+        It 'no categories enabled: reports success without any staging work' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo7'
             $stagingRoot = Join-Path $TestDrive 'staging7'
             $toolRoot = Join-Path $TestDrive 'tool7'
@@ -445,7 +477,7 @@ Describe 'ExportOrchestrator' {
             @(Get-ChildItem -LiteralPath $stagingRoot -Directory -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
 
-        It 'unknown -Category value throws' {
+        It 'unknown -Category value throws' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo8'
             $stagingRoot = Join-Path $TestDrive 'staging8'
             $toolRoot = Join-Path $TestDrive 'tool8'
@@ -460,7 +492,7 @@ Describe 'ExportOrchestrator' {
     }
 
     Context 'config and pre-flight gates' {
-        It 'role B config is rejected with an explicit error' {
+        It 'role B config is rejected with an explicit error' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo9'
             $stagingRoot = Join-Path $TestDrive 'staging9'
             $toolRoot = Join-Path $TestDrive 'tool9'
@@ -473,7 +505,7 @@ Describe 'ExportOrchestrator' {
             $err.Exception.Message | Should -BeLike "*role must be 'A'*"
         }
 
-        It 'pre-flight: missing node is an explicit error before any staging work' {
+        It 'pre-flight: missing node is an explicit error before any staging work' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo10'
             $stagingRoot = Join-Path $TestDrive 'staging10'
             $toolRoot = Join-Path $TestDrive 'tool10'
@@ -481,16 +513,18 @@ Describe 'ExportOrchestrator' {
             $cfg = New-OTestConfigFile -ToolRoot $toolRoot -RepoRoot $repoRoot -StagingRoot $stagingRoot
 
             Mock Get-Command { return $null } -ParameterFilter { $Name -eq 'node' }
+            Mock Get-Command { [pscustomobject]@{ Name = 'npm'; Source = 'C:\fake\npm' } } -ParameterFilter { $Name -eq 'npm' }
 
             $err = $null
             try { Invoke-OSyncExport -ConfigPath $cfg -Category 'winget,pip,npm,dotfiles' } catch { $err = $_ }
             $err | Should -Not -BeNullOrEmpty
-            $err.Exception.Message | Should -BeLike '*node*'
+            $err.Exception.Message | Should -BeLike '*node (npm category)*'
+            $err.Exception.Message | Should -Not -BeLike '*npm (npm category)*'
             # no staging generation was created
             @(Get-ChildItem -LiteralPath $stagingRoot -Directory -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
 
-        It 'pre-flight: missing python is an explicit error' {
+        It 'pre-flight: missing python is an explicit error' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo11'
             $stagingRoot = Join-Path $TestDrive 'staging11'
             $toolRoot = Join-Path $TestDrive 'tool11'
@@ -507,7 +541,7 @@ Describe 'ExportOrchestrator' {
     }
 
     Context '-SkipRuntime (reuse previously published runtime payloads)' {
-        It 'reuses repoRoot payloads, never calls Export-OSyncRuntime, and publishes with an intact trust chain' {
+        It 'reuses repoRoot payloads, never calls Export-OSyncRuntime, and publishes with an intact trust chain' -Tag 'Medium' {
             $repoRoot = Join-Path $TestDrive 'repo12'
             $stagingRoot = Join-Path $TestDrive 'staging12'
             $toolRoot = Join-Path $TestDrive 'tool12'
@@ -519,8 +553,9 @@ Describe 'ExportOrchestrator' {
 
             $report.success | Should -Be $true
             $report.published | Should -Be $true
-            # runtime export was NOT called; the category exports ran in order
-            $script:CallLog | Should -Be @('winget', 'pip', 'npm', 'dotfiles')
+            # runtime export was NOT called; all other category exports ran
+            @($script:CallLog | Sort-Object) | Should -Be @(@('winget', 'pip', 'npm', 'dotfiles') | Sort-Object)
+            $script:CallLog.Count | Should -Be 4
             $report.categories.runtime.status | Should -Be 'ok'
             $report.categories.runtime.report.reused | Should -Be $true
             $report.categories.runtime.report.runtimeWingetIds | Should -Be @('Python.Python.3.12', 'OpenJS.NodeJS.LTS')
@@ -541,7 +576,7 @@ Describe 'ExportOrchestrator' {
             Test-Path -LiteralPath (Join-Path $repoRoot 'winget\Python.Python.3.12\python.yaml') | Should -Be $true
         }
 
-        It 'prefers the latest successful local generation for -SkipRuntime' {
+        It 'prefers the latest successful local generation for -SkipRuntime' -Tag 'Medium' {
             $repoRoot = Join-Path $TestDrive 'repo-local-runtime'
             $stagingRoot = Join-Path $TestDrive 'staging-local-runtime'
             $toolRoot = Join-Path $TestDrive 'tool-local-runtime'
@@ -559,7 +594,7 @@ Describe 'ExportOrchestrator' {
             Test-Path -LiteralPath (Join-Path $report.stagingDir 'runtime\tool\README.md') | Should -BeTrue
         }
 
-        It 'throws fail-fast when no previous runtime payload exists (no staging work)' {
+        It 'throws fail-fast when no previous runtime payload exists (no staging work)' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo13'
             $stagingRoot = Join-Path $TestDrive 'staging13'
             $toolRoot = Join-Path $TestDrive 'tool13'
@@ -575,7 +610,7 @@ Describe 'ExportOrchestrator' {
             @(Get-ChildItem -LiteralPath $stagingRoot -Directory -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
 
-        It 'throws fail-fast naming the missing runtime winget payload(s)' {
+        It 'throws fail-fast naming the missing runtime winget payload(s)' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo14'
             $stagingRoot = Join-Path $TestDrive 'staging14'
             $toolRoot = Join-Path $TestDrive 'tool14'
@@ -596,7 +631,7 @@ Describe 'ExportOrchestrator' {
     }
 
     Context 'no-change export' {
-        It 'reports success without publishing or advancing the formal index' {
+        It 'reports success without publishing or advancing the formal index' -Tag 'Fast' {
             $repoRoot = Join-Path $TestDrive 'repo-noop'
             $stagingRoot = Join-Path $TestDrive 'staging-noop'
             $toolRoot = Join-Path $TestDrive 'tool-noop'
@@ -606,7 +641,8 @@ Describe 'ExportOrchestrator' {
             $indexPath = Join-Path $repoRoot 'index.json'
             $before = [System.IO.File]::ReadAllBytes($indexPath)
             $beforeMtime = (Get-Item -LiteralPath $indexPath).LastWriteTimeUtc
-            Start-Sleep -Milliseconds 1100
+            # Free the same-second staging generation name without sleeping.
+            Remove-Item -LiteralPath $first.stagingDir -Recurse -Force
 
             $second = Invoke-OSyncExport -ConfigPath $cfg -Quiet
 
@@ -650,7 +686,7 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
         }
     }
 
-    It 'reuses identical content even when timestamps differ' {
+    It 'reuses identical content even when timestamps differ' -Tag 'Fast' {
         (Get-Item -LiteralPath (Join-Path $script:publishStaging 'winget\pkg\same.yaml')).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(1)
         $null = New-OSyncFilesManifest -Dir (Join-Path $script:publishStaging 'winget')
 
@@ -662,7 +698,7 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
         $plan.reusedBytes | Should -Be 4
     }
 
-    It 'plans additions, changes, deletions and missing-target repairs by content' {
+    It 'plans additions, changes, deletions and missing-target repairs by content' -Tag 'Fast' {
         [System.IO.File]::WriteAllText((Join-Path $script:publishRepo 'winget\pkg\change.yaml'), 'old')
         [System.IO.File]::WriteAllText((Join-Path $script:publishRepo 'winget\pkg\delete.yaml'), 'delete')
         $null = New-OSyncFilesManifest -Dir (Join-Path $script:publishRepo 'winget')
@@ -679,7 +715,7 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
         $plan.repairReasons | Should -Contain 'target missing: pkg/same.yaml'
     }
 
-    It 'falls back to a full category plan when the published manifest is damaged' {
+    It 'falls back to a full category plan when the published manifest is damaged' -Tag 'Fast' {
         [System.IO.File]::WriteAllText((Join-Path $script:publishRepo 'winget\files.json'), '{broken')
 
         $plan = Get-OSyncPublishCategoryPlan -Category winget -StagingDir $script:publishStaging -RepoRoot $script:publishRepo
@@ -690,7 +726,7 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
         $plan.fallbackReason | Should -Match 'unreadable'
     }
 
-    It 'writes only changed payloads, deletes stale files and preserves unchanged index records' {
+    It 'writes only changed payloads, deletes stale files and preserves unchanged index records' -Tag 'Fast' {
         [System.IO.File]::WriteAllText((Join-Path $script:publishRepo 'winget\pkg\delete.yaml'), 'delete')
         $null = New-OSyncFilesManifest -Dir (Join-Path $script:publishRepo 'winget')
         $null = Publish-OSyncIndex -StagingDir $script:publishRepo
@@ -715,21 +751,21 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
         $newIndex.categories.winget.sha256 | Should -Not -Be $oldIndex.categories.winget.sha256
     }
 
-    It 'returns a successful no-op plan without touching the formal index' {
+    It 'returns a successful no-op plan without touching the formal index' -Tag 'Fast' {
         $indexPath = Join-Path $script:publishRepo 'index.json'
         $before = [System.IO.File]::ReadAllBytes($indexPath)
-        $beforeMtime = (Get-Item -LiteralPath $indexPath).LastWriteTimeUtc
-        Start-Sleep -Milliseconds 30
+        $sentinelMtime = [datetime]::SpecifyKind([datetime]'2020-01-01T00:00:00', [System.DateTimeKind]::Utc)
+        (Get-Item -LiteralPath $indexPath).LastWriteTimeUtc = $sentinelMtime
 
         $result = Invoke-OSyncIncrementalPublish -StagingDir $script:publishStaging -RepoRoot $script:publishRepo -Config $script:PublishTestConfig
 
         $result.noOp | Should -BeTrue
         $result.published | Should -BeFalse
         [System.IO.File]::ReadAllBytes($indexPath) | Should -Be $before
-        (Get-Item -LiteralPath $indexPath).LastWriteTimeUtc | Should -Be $beforeMtime
+        (Get-Item -LiteralPath $indexPath).LastWriteTimeUtc | Should -Be $sentinelMtime
     }
 
-    It 'does not advance the index when a payload copy fails' {
+    It 'does not advance the index when a payload copy fails' -Tag 'Fast' {
         [System.IO.File]::WriteAllText((Join-Path $script:publishStaging 'winget\pkg\same.yaml'), 'changed')
         $null = New-OSyncFilesManifest -Dir (Join-Path $script:publishStaging 'winget')
         $null = Publish-OSyncIndex -StagingDir $script:publishStaging
@@ -741,7 +777,7 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
         [System.IO.File]::ReadAllText($indexPath) | Should -Be $before
     }
 
-    It 'does not advance the index when a stale-file deletion fails' {
+    It 'does not advance the index when a stale-file deletion fails' -Tag 'Fast' {
         [System.IO.File]::WriteAllText((Join-Path $script:publishRepo 'winget\pkg\delete.yaml'), 'delete')
         $null = New-OSyncFilesManifest -Dir (Join-Path $script:publishRepo 'winget')
         $null = Publish-OSyncIndex -StagingDir $script:publishRepo
@@ -752,5 +788,59 @@ Describe 'ExportOrchestrator: content-based incremental publication' {
 
         { Invoke-OSyncIncrementalPublish -StagingDir $script:publishStaging -RepoRoot $script:publishRepo -Config $script:PublishTestConfig } | Should -Throw -ExpectedMessage '*injected delete failure*'
         [System.IO.File]::ReadAllText($indexPath) | Should -Be $before
+    }
+}
+
+Describe 'ExportOrchestrator: category selection and refresh target pure rules' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\src\lib\ExportOrchestrator.ps1')
+    }
+
+    It 'trims whitespace and drops empty comma-separated entries in requested categories' -Tag 'Fast' {
+        $categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $true; dotfiles = $true }
+        $sel = Get-OSyncExportCategorySelection -Category ' pip , , winget ,' -Categories $categories
+        $sel.Requested | Should -Be @('pip', 'winget')
+        $sel.Enabled | Should -Be @('pip', 'winget')
+    }
+
+    It 'intersects requested categories with enabled config.categories' -Tag 'Fast' {
+        $categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $false; dotfiles = $true }
+        $sel = Get-OSyncExportCategorySelection -Category 'winget,pip,npm,dotfiles' -Categories $categories
+        $sel.Requested | Should -Be @('winget', 'pip', 'npm', 'dotfiles')
+        @($sel.Enabled | Sort-Object) | Should -Be @('dotfiles', 'pip', 'winget')
+    }
+
+    It 'returns an empty enabled set when every requested category is disabled in config' -Tag 'Fast' {
+        $categories = [pscustomobject]@{ winget = $false; pip = $false; npm = $false; dotfiles = $false }
+        $sel = Get-OSyncExportCategorySelection -Category 'winget,npm' -Categories $categories
+        $sel.Requested.Count | Should -Be 2
+        $sel.Enabled.Count | Should -Be 0
+    }
+
+    It 'returns empty requested and enabled sets for an empty category string' -Tag 'Fast' {
+        $categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $true; dotfiles = $true }
+        $sel = Get-OSyncExportCategorySelection -Category ' , ' -Categories $categories
+        $sel.Requested.Count | Should -Be 0
+        $sel.Enabled.Count | Should -Be 0
+    }
+
+    It 'throws on unknown category values without being masked by config toggles' -Tag 'Fast' {
+        $categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $true; dotfiles = $true }
+        { Get-OSyncExportCategorySelection -Category 'winget, bogus ,unknown2' -Categories $categories } |
+            Should -Throw -ExpectedMessage "*unknown -Category value(s): 'bogus, unknown2'*"
+    }
+
+    It 'refresh targets exclude dotfiles and include runtime unless SkipRuntime is set' -Tag 'Fast' {
+        $refresh = @(Get-OSyncExportRefreshCategories -Enabled @('winget', 'pip', 'dotfiles'))
+        @($refresh | Sort-Object) | Should -Be @('pip', 'runtime', 'winget')
+    }
+
+    It 'refresh targets with SkipRuntime omit runtime and dotfiles' -Tag 'Fast' {
+        $refresh = @(Get-OSyncExportRefreshCategories -Enabled @('winget', 'dotfiles') -SkipRuntime)
+        $refresh | Should -Be @('winget')
+    }
+
+    It 'refresh targets are empty when only dotfiles is enabled and SkipRuntime is set' -Tag 'Fast' {
+        @(Get-OSyncExportRefreshCategories -Enabled @('dotfiles') -SkipRuntime).Count | Should -Be 0
     }
 }

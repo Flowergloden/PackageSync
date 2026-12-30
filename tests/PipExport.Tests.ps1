@@ -5,10 +5,12 @@
     export.
 
 .DESCRIPTION
-    All pip invocations are MOCKED (Mock Invoke-OSyncPipDownload / Mock
-    Resolve-OSyncPython) - no network access and no real python needed.
-    Everything runs under $TestDrive; the real config/manifests are never
-    touched.
+    Export orchestration mocks Invoke-OSyncPipDownload / Resolve-OSyncPython
+    (no network and no real python). Test-OSyncPythonInterpreter and
+    Invoke-OSyncPipDownload also run local TestDrive .cmd process-seam stubs
+    via cmd.exe to verify native wrapper behavior (tagged Medium); all other
+    tests are in-process (tagged Fast). Write-OSyncLog is REAL and writes JSONL
+    under TestDrive. The real config/manifests are never touched.
 
     Run:
       powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests\PipExport.Tests.ps1 -PassThru"
@@ -85,10 +87,25 @@ Describe 'PipExport' {
                 }
             }
         }
+
+        function Get-OTestLogEvents {
+            param([Parameter(Mandatory = $true)]$Config)
+            $logDir = Join-Path $Config.repoRoot 'logs'
+            $events = @()
+            if (Test-Path -LiteralPath $logDir -PathType Container) {
+                $events = @(Get-ChildItem -LiteralPath $logDir -Filter 'osync-*.jsonl' -File |
+                    ForEach-Object {
+                        Get-Content -LiteralPath $_.FullName -Encoding UTF8 |
+                            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                            ForEach-Object { $_ | ConvertFrom-Json }
+                    })
+            }
+            return ,$events
+        }
     }
 
     Context 'Get-OSyncPipDownloadArgs - argument assembly' {
-        It 'returns the pinned B-side platform default when no args are supplied' {
+        It 'returns the pinned B-side platform default when no args are supplied' -Tag 'Fast' {
             $args = Get-OSyncPipDownloadArgs -DownloadArgs @()
             $args.Count | Should -Be 9
             ($args -join ' ') | Should -Be ($script:DefaultArgs -join ' ')
@@ -98,12 +115,12 @@ Describe 'PipExport' {
             $args | Should -Contain 'cp312'
         }
 
-        It 'returns the built-in default for a null config value (pin never dropped)' {
+        It 'returns the built-in default for a null config value (pin never dropped)' -Tag 'Fast' {
             $args = Get-OSyncPipDownloadArgs -DownloadArgs $null
             ($args -join ' ') | Should -Be ($script:DefaultArgs -join ' ')
         }
 
-        It 'passes caller-supplied args through verbatim' {
+        It 'passes caller-supplied args through verbatim' -Tag 'Fast' {
             $custom = @('--only-binary=:all:', '--platform', 'win_amd64', '--python-version', '3.12', '--implementation', 'cp', '--abi', 'cp312', '--no-deps')
             $args = Get-OSyncPipDownloadArgs -DownloadArgs $custom
             ($args -join ' ') | Should -Be ($custom -join ' ')
@@ -111,37 +128,37 @@ Describe 'PipExport' {
     }
 
     Context 'Test-OSyncPythonInterpreter' {
-        It 'accepts an executable that prints a Python version and exits 0' {
+        It 'accepts an executable that prints a Python version and exits 0' -Tag 'Medium' {
             $ok = Join-Path $TestDrive 'ok.cmd'
             Set-Content -LiteralPath $ok -Value @('@echo Python 3.12.10', '@exit /b 0') -Encoding ASCII
             Test-OSyncPythonInterpreter -PythonPath $ok | Should -BeTrue
         }
 
-        It 'rejects an executable that exits non-zero' {
+        It 'rejects an executable that exits non-zero' -Tag 'Medium' {
             $bad = Join-Path $TestDrive 'bad.cmd'
             Set-Content -LiteralPath $bad -Value @('@echo Python 3.12.10', '@exit /b 1') -Encoding ASCII
             Test-OSyncPythonInterpreter -PythonPath $bad | Should -BeFalse
         }
 
-        It 'rejects a stub that exits 0 without printing a version' {
+        It 'rejects a stub that exits 0 without printing a version' -Tag 'Medium' {
             $stub = Join-Path $TestDrive 'stub.cmd'
             Set-Content -LiteralPath $stub -Value '@exit /b 0' -Encoding ASCII
             Test-OSyncPythonInterpreter -PythonPath $stub | Should -BeFalse
         }
 
-        It 'rejects a missing file' {
+        It 'rejects a missing file' -Tag 'Fast' {
             Test-OSyncPythonInterpreter -PythonPath (Join-Path $TestDrive 'missing.exe') | Should -BeFalse
         }
     }
 
     Context 'Resolve-OSyncPython' {
-        It 'uses the python command from PATH when it is a working interpreter' {
+        It 'uses the python command from PATH when it is a working interpreter' -Tag 'Fast' {
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\somewhere\python.exe' } }
             Mock Test-OSyncPythonInterpreter { $true }
             Resolve-OSyncPython -FallbackPath 'C:\does-not-exist\python.exe' | Should -Be 'C:\somewhere\python.exe'
         }
 
-        It 'iterates MULTIPLE PATH candidates and picks the first WORKING one (store stub rejected)' {
+        It 'iterates MULTIPLE PATH candidates and picks the first WORKING one (store stub rejected)' -Tag 'Fast' {
             # Regression: real Python 3.12 + the WindowsApps store stub are
             # BOTH on PATH in the elevated production context. Get-Command
             # returns an array; the old code passed the array to the [string]
@@ -159,7 +176,7 @@ Describe 'PipExport' {
             Resolve-OSyncPython | Should -Be 'C:\Python312\python.exe'
         }
 
-        It 'stops at the FIRST working candidate without probing the rest' {
+        It 'stops at the FIRST working candidate without probing the rest' -Tag 'Fast' {
             Mock Get-Command {
                 @(
                     [pscustomobject]@{ Source = 'C:\first\python.exe' },
@@ -176,7 +193,7 @@ Describe 'PipExport' {
             $script:ProbedPaths | Should -Be @('C:\first\python.exe')
         }
 
-        It 'falls back when ALL PATH candidates are stubs' {
+        It 'falls back when ALL PATH candidates are stubs' -Tag 'Fast' {
             Mock Get-Command {
                 @(
                     [pscustomobject]@{ Source = 'C:\WindowsApps\python.exe' },
@@ -190,7 +207,7 @@ Describe 'PipExport' {
             Resolve-OSyncPython | Should -Be 'C:\Program Files\Python312\python.exe'
         }
 
-        It 'falls back to the pinned C:\Program Files\Python312\python.exe when the PATH candidate is a stub' {
+        It 'falls back to the pinned C:\Program Files\Python312\python.exe when the PATH candidate is a stub' -Tag 'Fast' {
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\WindowsApps\python.exe' } }
             Mock Test-OSyncPythonInterpreter {
                 param([string]$PythonPath)
@@ -199,7 +216,7 @@ Describe 'PipExport' {
             Resolve-OSyncPython | Should -Be 'C:\Program Files\Python312\python.exe'
         }
 
-        It 'falls back when python is not on PATH at all' {
+        It 'falls back when python is not on PATH at all' -Tag 'Fast' {
             Mock Get-Command { $null }
             Mock Test-OSyncPythonInterpreter {
                 param([string]$PythonPath)
@@ -208,7 +225,7 @@ Describe 'PipExport' {
             Resolve-OSyncPython | Should -Be 'C:\Program Files\Python312\python.exe'
         }
 
-        It 'throws naming the fallback when neither yields a working interpreter' {
+        It 'throws naming the fallback when neither yields a working interpreter' -Tag 'Fast' {
             Mock Get-Command { $null }
             Mock Test-OSyncPythonInterpreter { $false }
             { Resolve-OSyncPython -FallbackPath 'C:\nope\python.exe' } |
@@ -217,14 +234,14 @@ Describe 'PipExport' {
     }
 
     Context 'Assert-OSyncNoSdist' {
-        It 'passes on a directory containing only wheels' {
+        It 'passes on a directory containing only wheels' -Tag 'Fast' {
             $d = Join-Path $TestDrive 'wheels-only'
             New-Item -ItemType Directory -Path $d -Force | Out-Null
             New-Item -ItemType File -Path (Join-Path $d 'six-1.17.0-py2.py3-none-any.whl') -Force | Out-Null
             Assert-OSyncNoSdist -PipDir $d | Should -BeTrue
         }
 
-        It 'throws and names the offending file when a .tar.gz sdist is present' {
+        It 'throws and names the offending file when a .tar.gz sdist is present' -Tag 'Fast' {
             $d = Join-Path $TestDrive 'with-sdist'
             New-Item -ItemType Directory -Path $d -Force | Out-Null
             New-Item -ItemType File -Path (Join-Path $d 'evil-1.0.tar.gz') -Force | Out-Null
@@ -232,7 +249,7 @@ Describe 'PipExport' {
                 Should -Throw -ExpectedMessage "*evil-1.0.tar.gz*"
         }
 
-        It 'skips the check entirely when AllowSdist is true' {
+        It 'skips the check entirely when AllowSdist is true' -Tag 'Fast' {
             $d = Join-Path $TestDrive 'allow-sdist'
             New-Item -ItemType Directory -Path $d -Force | Out-Null
             New-Item -ItemType File -Path (Join-Path $d 'ok-1.0.tar.gz') -Force | Out-Null
@@ -241,14 +258,14 @@ Describe 'PipExport' {
     }
 
     Context 'ConvertFrom-OSyncWheelFileName - PEP 427 parsing' {
-        It 'parses a plain 5-part wheel name' {
+        It 'parses a plain 5-part wheel name' -Tag 'Fast' {
             $w = ConvertFrom-OSyncWheelFileName -FileName 'six-1.17.0-py2.py3-none-any.whl'
             $w.Name | Should -Be 'six'
             $w.Version | Should -Be '1.17.0'
             $w.Pin | Should -Be 'six==1.17.0'
         }
 
-        It 'accepts a 6-part name whose build tag starts with a digit' {
+        It 'accepts a 6-part name whose build tag starts with a digit' -Tag 'Fast' {
             # dist-version-BUILD-python-abi-platform: part[2] = '1' is the
             # PEP 427 build tag.
             $w = ConvertFrom-OSyncWheelFileName -FileName 'my_pkg-2.0-1-cp312-cp312-win_amd64.whl'
@@ -257,24 +274,24 @@ Describe 'PipExport' {
             $w.Pin | Should -Be 'my_pkg==2.0'
         }
 
-        It 'keeps a PEP 440 local version segment (+abc) verbatim' {
+        It 'keeps a PEP 440 local version segment (+abc) verbatim' -Tag 'Fast' {
             $w = ConvertFrom-OSyncWheelFileName -FileName 'foo-1.0.1+abc-py3-none-any.whl'
             $w.Version | Should -Be '1.0.1+abc'
             $w.Pin | Should -Be 'foo==1.0.1+abc'
         }
 
-        It 'returns $null for too-few parts' {
+        It 'returns $null for too-few parts' -Tag 'Fast' {
             ConvertFrom-OSyncWheelFileName -FileName 'foo-1.0.whl' | Should -BeNullOrEmpty
             ConvertFrom-OSyncWheelFileName -FileName 'foo.whl' | Should -BeNullOrEmpty
         }
 
-        It 'returns $null for a 6-part name whose build tag is not numeric' {
+        It 'returns $null for a 6-part name whose build tag is not numeric' -Tag 'Fast' {
             ConvertFrom-OSyncWheelFileName -FileName 'foo-1.0-x-py3-none-any.whl' | Should -BeNullOrEmpty
         }
     }
 
     Context 'Get-OSyncPipLocalWheelPlan' {
-        It 'scans TOP-LEVEL wheels only (a wheel in a subdirectory is ignored)' {
+        It 'scans TOP-LEVEL wheels only (a wheel in a subdirectory is ignored)' -Tag 'Fast' {
             $d = Join-Path $TestDrive 'plan-top'
             New-Item -ItemType Directory -Path (Join-Path $d 'nested') -Force | Out-Null
             New-Item -ItemType File -Path (Join-Path $d 'six-1.17.0-py2.py3-none-any.whl') -Force | Out-Null
@@ -290,7 +307,7 @@ Describe 'PipExport' {
             $plan.Wheels[0].Path | Should -Be (Join-Path $d 'six-1.17.0-py2.py3-none-any.whl')
         }
 
-        It 'buckets sdists and unparseable wheels and reports missing dirs' {
+        It 'buckets sdists and unparseable wheels and reports missing dirs' -Tag 'Fast' {
             $d = Join-Path $TestDrive 'plan-buckets'
             New-Item -ItemType Directory -Path $d -Force | Out-Null
             New-Item -ItemType File -Path (Join-Path $d 'six-1.17.0-py2.py3-none-any.whl') -Force | Out-Null
@@ -311,7 +328,7 @@ Describe 'PipExport' {
             $plan.MissingDirs[0].Dir | Should -Be $missing
         }
 
-        It 'returns empty buckets for an empty dir list' {
+        It 'returns empty buckets for an empty dir list' -Tag 'Fast' {
             $plan = Get-OSyncPipLocalWheelPlan -Dirs @()
             $plan.Wheels.Count | Should -Be 0
             $plan.Sdists.Count | Should -Be 0
@@ -321,7 +338,7 @@ Describe 'PipExport' {
     }
 
     Context 'Add-OSyncRequirementsPins' {
-        It 'appends a pin with the local marker, preserving a UTF-8 BOM and CRLF' {
+        It 'appends a pin with the local marker, preserving a UTF-8 BOM and CRLF' -Tag 'Fast' {
             $p = Join-Path $TestDrive 'req-bom-crlf.txt'
             [System.IO.File]::WriteAllText($p, "six==1.17.0`r`n", (New-Object System.Text.UTF8Encoding($true)))
 
@@ -336,7 +353,7 @@ Describe 'PipExport' {
             $text | Should -Be "six==1.17.0`r`nmy_pkg==2.0  # local: my_pkg-2.0-1-cp312-cp312-win_amd64.whl`r`n"
         }
 
-        It 'appends without a BOM and keeps LF line endings on an LF file' {
+        It 'appends without a BOM and keeps LF line endings on an LF file' -Tag 'Fast' {
             $p = Join-Path $TestDrive 'req-nobom-lf.txt'
             [System.IO.File]::WriteAllText($p, "six==1.17.0`n", (New-Object System.Text.UTF8Encoding($false)))
 
@@ -349,7 +366,7 @@ Describe 'PipExport' {
                 Should -Be "six==1.17.0`nfoo==1.0  # local: foo-1.0-py3-none-any.whl`n"
         }
 
-        It 'inserts the EOL separator when the file lacks a trailing newline' {
+        It 'inserts the EOL separator when the file lacks a trailing newline' -Tag 'Fast' {
             $p = Join-Path $TestDrive 'req-noeol.txt'
             [System.IO.File]::WriteAllText($p, 'six==1.17.0', (New-Object System.Text.UTF8Encoding($false)))
 
@@ -360,7 +377,7 @@ Describe 'PipExport' {
                 Should -Be "six==1.17.0`r`nfoo==1.0  # local: foo-1.0-py3-none-any.whl`r`n"
         }
 
-        It 'skips a pin already present under a different PEP 503 spelling and leaves the file untouched' {
+        It 'skips a pin already present under a different PEP 503 spelling and leaves the file untouched' -Tag 'Fast' {
             $p = Join-Path $TestDrive 'req-dedup.txt'
             [System.IO.File]::WriteAllText($p, "my.pkg==1.0`n", (New-Object System.Text.UTF8Encoding($false)))
             $before = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
@@ -374,21 +391,21 @@ Describe 'PipExport' {
     }
 
     Context 'Get-OSyncPipFailures' {
-        It 'extracts the requirement name from a "Could not find a version" error' {
+        It 'extracts the requirement name from a "Could not find a version" error' -Tag 'Fast' {
             $out = "ERROR: Could not find a version that satisfies the requirement nosuchpkg==9.9 (from versions: none)"
             $f = Get-OSyncPipFailures -PipOutput $out
             $f.Count | Should -Be 1
             $f[0].requirement | Should -Be 'nosuchpkg==9.9'
         }
 
-        It 'extracts the requirement name from a "The user requested" error' {
+        It 'extracts the requirement name from a "The user requested" error' -Tag 'Fast' {
             $out = "ERROR: The user requested binonly==1.0; binonly is not available as a binary."
             $f = Get-OSyncPipFailures -PipOutput $out
             $f.Count | Should -Be 1
             $f[0].requirement | Should -Be 'binonly==1.0'
         }
 
-        It 'falls back to the raw ERROR lines when nothing parseable is found' {
+        It 'falls back to the raw ERROR lines when nothing parseable is found' -Tag 'Fast' {
             $out = "Collecting six`r`nERROR: Some network failure occurred"
             $f = Get-OSyncPipFailures -PipOutput $out
             $f.Count | Should -Be 1
@@ -397,8 +414,8 @@ Describe 'PipExport' {
         }
     }
 
-    Context 'Invoke-OSyncPipDownload (real native invocation, no network)' {
-        It 'captures native stderr without throwing under ErrorActionPreference=Stop' {
+    Context 'Invoke-OSyncPipDownload (TestDrive .cmd process seam, no network)' {
+        It 'captures native stderr without throwing under ErrorActionPreference=Stop' -Tag 'Medium' {
             # A .cmd that writes to stderr and exits 0 stands in for pip's
             # progress/warning chatter. With EAP=Stop, PS 5.1 would otherwise
             # turn that stderr into a terminating NativeCommandError.
@@ -419,7 +436,7 @@ Describe 'PipExport' {
     }
 
     Context 'Export-OSyncPip (mocked pip invocation)' {
-        It 'returns a SINGLE report object - no leaked log paths in the pipeline' {
+        It 'returns a SINGLE report object - no leaked log paths in the pipeline' -Tag 'Fast' {
             # Regression: Write-OSyncLog RETURNS the JSONL path string; a bare
             # call leaks it into the success stream and Export-OSyncPip then
             # emits [logpath, logpath, ..., report] instead of the report.
@@ -442,7 +459,7 @@ Describe 'PipExport' {
             $report.status | Should -Be 'ok'
         }
 
-        It 'downloads via pip, copies requirements.txt and reports the wheels' {
+        It 'downloads via pip, copies requirements.txt and reports the wheels' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'happy'
             Mock Resolve-OSyncPython { 'python.exe' }
             Mock Invoke-OSyncPipDownload {
@@ -470,7 +487,7 @@ Describe 'PipExport' {
                 Should -Be (Get-FileHash -LiteralPath $script:RequirementsPath -Algorithm SHA256).Hash
         }
 
-        It 'applies the platform-pin default when the config downloadArgs is empty' {
+        It 'applies the platform-pin default when the config downloadArgs is empty' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'emptyargs'
             Mock Resolve-OSyncPython { 'python.exe' }
             Mock Invoke-OSyncPipDownload {
@@ -484,7 +501,7 @@ Describe 'PipExport' {
             ($script:CapturedEmptyArgs -join ' ') | Should -Be ($script:DefaultArgs -join ' ')
         }
 
-        It 'passes the config downloadArgs through to the pip invocation' {
+        It 'passes the config downloadArgs through to the pip invocation' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'customargs'
             $custom = @('--only-binary=:all:', '--platform', 'win_arm64', '--python-version', '3.11', '--implementation', 'cp', '--abi', 'cp311')
             Mock Resolve-OSyncPython { 'python.exe' }
@@ -499,7 +516,7 @@ Describe 'PipExport' {
             ($script:CapturedCustomArgs -join ' ') | Should -Be ($custom -join ' ')
         }
 
-        It 'records the failure in the report and rethrows when pip exits non-zero' {
+        It 'records the failure in the report and rethrows when pip exits non-zero' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'fail'
             Mock Resolve-OSyncPython { 'python.exe' }
             Mock Invoke-OSyncPipDownload {
@@ -521,7 +538,7 @@ Describe 'PipExport' {
             $saved.failed[0].requirement | Should -Be 'nosuchpkg==9.9'
         }
 
-        It 'fails the export when an sdist shows up in the staging pip dir' {
+        It 'fails the export when an sdist shows up in the staging pip dir' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'sdist'
             $pipDir = Join-Path $staging 'pip'
             New-Item -ItemType Directory -Path $pipDir -Force | Out-Null
@@ -537,7 +554,7 @@ Describe 'PipExport' {
                 Should -Throw -ExpectedMessage "*evil-0.1.tar.gz*"
         }
 
-        It 'allows sdists when config.pip.allowSdist is true' {
+        It 'allows sdists when config.pip.allowSdist is true' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'sdist-allowed'
             $pipDir = Join-Path $staging 'pip'
             New-Item -ItemType Directory -Path $pipDir -Force | Out-Null
@@ -553,14 +570,14 @@ Describe 'PipExport' {
             $report.status | Should -Be 'ok'
         }
 
-        It 'throws when the requirements file does not exist (tool-root-relative path)' {
+        It 'throws when the requirements file does not exist (tool-root-relative path)' -Tag 'Fast' {
             $cfg = New-OTestConfig -RepoRoot (Join-Path $TestDrive 'noreq')
             Mock Resolve-OSyncPython { 'python.exe' }
             { Export-OSyncPip -Config $cfg -StagingDir (Join-Path $TestDrive 'x') } |
                 Should -Throw -ExpectedMessage "*requirements file not found*"
         }
 
-        It 'aborts when no python interpreter can be resolved' {
+        It 'aborts when no python interpreter can be resolved' -Tag 'Fast' {
             Mock Resolve-OSyncPython { throw 'Resolve-OSyncPython: no usable python interpreter found' }
             { Export-OSyncPip -Config (New-OTestConfig) -StagingDir (Join-Path $TestDrive 'y') } |
                 Should -Throw -ExpectedMessage "*no usable python interpreter*"
@@ -568,7 +585,7 @@ Describe 'PipExport' {
     }
 
     Context 'Export-OSyncPip - local wheel dirs (paths.pipLocalDirs)' {
-        It 'copies local wheels into staging and appends their pins to the STAGING requirements copy only' {
+        It 'copies local wheels into staging and appends their pins to the STAGING requirements copy only' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-happy'
             $localDir = Join-Path $TestDrive 'local-wheels-happy'
             New-Item -ItemType Directory -Path $localDir -Force | Out-Null
@@ -606,7 +623,7 @@ Describe 'PipExport' {
             $report.local[0].action | Should -Be 'copied'
         }
 
-        It 'keeps the delivered requirements.txt byte-identical when paths.pipLocalDirs is absent' {
+        It 'keeps the delivered requirements.txt byte-identical when paths.pipLocalDirs is absent' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-key-absent'
             Mock Resolve-OSyncPython { 'python.exe' }
             Mock Invoke-OSyncPipDownload {
@@ -622,7 +639,7 @@ Describe 'PipExport' {
             $report.local.Count | Should -Be 0
         }
 
-        It 'never copies a local sdist: warning + skipped-sdist entry, no-sdist assertion still passes' {
+        It 'never copies a local sdist: warning + skipped-sdist entry, no-sdist assertion still passes' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-sdist'
             $localDir = Join-Path $TestDrive 'local-wheels-sdist'
             New-Item -ItemType Directory -Path $localDir -Force | Out-Null
@@ -634,21 +651,20 @@ Describe 'PipExport' {
                 New-Item -ItemType File -Path (Join-Path $Destination 'six-1.17.0-py2.py3-none-any.whl') -Force | Out-Null
                 return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
             }
-            Mock Write-OSyncLog { }
-
-            $report = Export-OSyncPip -Config (New-OTestConfig -WithPipLocalDirs -PipLocalDirs @($localDir)) -StagingDir $staging
+            $cfg = New-OTestConfig -WithPipLocalDirs -PipLocalDirs @($localDir)
+            $report = Export-OSyncPip -Config $cfg -StagingDir $staging
 
             $report.status | Should -Be 'ok'
             (Test-Path -LiteralPath (Join-Path $staging 'pip\private-1.0.tar.gz')) | Should -BeFalse
             $report.local.Count | Should -Be 1
             $report.local[0].file | Should -Be 'private-1.0.tar.gz'
             $report.local[0].action | Should -Be 'skipped-sdist'
-            Should -Invoke Write-OSyncLog -Times 1 -Exactly -ParameterFilter {
-                $Level -eq 'Warning' -and $Message -like '*private-1.0.tar.gz*'
-            }
+            $events = @(Get-OTestLogEvents -Config $cfg)
+            $warnings = @($events | Where-Object { $_.level -eq 'Warning' -and $_.message -like '*private-1.0.tar.gz*' })
+            $warnings.Count | Should -Be 1
         }
 
-        It 'skips an unparseable wheel name: warning + skipped-unparseable entry, no copy' {
+        It 'skips an unparseable wheel name: warning + skipped-unparseable entry, no copy' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-unparseable'
             $localDir = Join-Path $TestDrive 'local-wheels-unparseable'
             New-Item -ItemType Directory -Path $localDir -Force | Out-Null
@@ -660,20 +676,19 @@ Describe 'PipExport' {
                 New-Item -ItemType File -Path (Join-Path $Destination 'six-1.17.0-py2.py3-none-any.whl') -Force | Out-Null
                 return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
             }
-            Mock Write-OSyncLog { }
-
-            $report = Export-OSyncPip -Config (New-OTestConfig -WithPipLocalDirs -PipLocalDirs @($localDir)) -StagingDir $staging
+            $cfg = New-OTestConfig -WithPipLocalDirs -PipLocalDirs @($localDir)
+            $report = Export-OSyncPip -Config $cfg -StagingDir $staging
 
             (Test-Path -LiteralPath (Join-Path $staging 'pip\broken.whl')) | Should -BeFalse
             $report.local.Count | Should -Be 1
             $report.local[0].file | Should -Be 'broken.whl'
             $report.local[0].action | Should -Be 'skipped-unparseable'
-            Should -Invoke Write-OSyncLog -Times 1 -Exactly -ParameterFilter {
-                $Level -eq 'Warning' -and $Message -like '*broken.whl*'
-            }
+            $events = @(Get-OTestLogEvents -Config $cfg)
+            $warnings = @($events | Where-Object { $_.level -eq 'Warning' -and $_.message -like '*broken.whl*' })
+            $warnings.Count | Should -Be 1
         }
 
-        It 'copies a wheel whose pin already exists but does NOT append a duplicate pin (PEP 503 dedup)' {
+        It 'copies a wheel whose pin already exists but does NOT append a duplicate pin (PEP 503 dedup)' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-pin-exists'
             $localDir = Join-Path $TestDrive 'local-wheels-pin-exists'
             New-Item -ItemType Directory -Path $localDir -Force | Out-Null
@@ -697,7 +712,7 @@ Describe 'PipExport' {
                 Should -Be (Get-FileHash -LiteralPath $script:RequirementsPath -Algorithm SHA256).Hash
         }
 
-        It 'treats an empty pipLocalDirs array as OFF and still emits exactly ONE report object' {
+        It 'treats an empty pipLocalDirs array as OFF and still emits exactly ONE report object' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-empty'
             Mock Resolve-OSyncPython { 'python.exe' }
             Mock Invoke-OSyncPipDownload {
@@ -715,7 +730,7 @@ Describe 'PipExport' {
                 Should -Be (Get-FileHash -LiteralPath $script:RequirementsPath -Algorithm SHA256).Hash
         }
 
-        It 'warns and reports missing-dir for a non-existent local dir' {
+        It 'warns and reports missing-dir for a non-existent local dir' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'local-missing-dir'
             $missing = Join-Path $TestDrive 'local-dir-does-not-exist'
 
@@ -725,17 +740,16 @@ Describe 'PipExport' {
                 New-Item -ItemType File -Path (Join-Path $Destination 'six-1.17.0-py2.py3-none-any.whl') -Force | Out-Null
                 return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
             }
-            Mock Write-OSyncLog { }
-
-            $report = Export-OSyncPip -Config (New-OTestConfig -WithPipLocalDirs -PipLocalDirs @($missing)) -StagingDir $staging
+            $cfg = New-OTestConfig -WithPipLocalDirs -PipLocalDirs @($missing)
+            $report = Export-OSyncPip -Config $cfg -StagingDir $staging
 
             $report.status | Should -Be 'ok'
             $report.local.Count | Should -Be 1
             $report.local[0].file | Should -Be $missing
             $report.local[0].action | Should -Be 'missing-dir'
-            Should -Invoke Write-OSyncLog -Times 1 -Exactly -ParameterFilter {
-                $Level -eq 'Warning' -and $Message -like '*local-dir-does-not-exist*'
-            }
+            $events = @(Get-OTestLogEvents -Config $cfg)
+            $warnings = @($events | Where-Object { $_.level -eq 'Warning' -and $_.message -like '*local-dir-does-not-exist*' })
+            $warnings.Count | Should -Be 1
         }
     }
 }

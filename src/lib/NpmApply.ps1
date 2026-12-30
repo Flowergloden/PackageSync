@@ -383,6 +383,72 @@ function Invoke-OBunCli {
     return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = @($lines); TimedOut = $false }
 }
 
+function Get-ONpmApplyTaskPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][bool]$ManageTask,
+        [Parameter(Mandatory = $false)][AllowNull()][object]$TaskState
+    )
+
+    $active = $ManageTask -and ($null -ne $TaskState)
+    return [pscustomobject]@{
+        TaskMissing    = ($ManageTask -and $null -eq $TaskState)
+        StopBeforeCopy = ($active -and $TaskState -eq 'Running')
+        CopyLocal      = $active
+        StartAfterCopy = $active
+    }
+}
+
+function Merge-ONpmApplyStateNpm {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)][AllowNull()][object]$CurrentNpm,
+        [Parameter(Mandatory = $true)][bool]$BunRan,
+        [Parameter(Mandatory = $true)][string]$At
+    )
+
+    $npmState = [ordered]@{}
+    if ($null -ne $CurrentNpm -and $CurrentNpm -is [System.Collections.IDictionary]) {
+        foreach ($key in $CurrentNpm.Keys) { $npmState[$key] = $CurrentNpm[$key] }
+    }
+    $npmState['registryOk'] = $true
+    $npmState['at'] = $At
+    if ($BunRan) {
+        $npmState['bun'] = [ordered]@{ bunOk = $true; at = $At }
+    }
+    return $npmState
+}
+
+function New-ONpmApplyReport {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$RegistryUrl,
+        [Parameter(Mandatory = $true)][string]$NodeInstallDir,
+        [Parameter(Mandatory = $true)][bool]$NpmrcChanged,
+        [Parameter(Mandatory = $true)][string]$Spec,
+        [Parameter(Mandatory = $true)][string]$GhostName,
+        [Parameter(Mandatory = $true)][double]$GhostElapsedSec,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$ConfigGetRegistry,
+        [Parameter(Mandatory = $true)][object]$BunReport,
+        [Parameter(Mandatory = $true)][string]$At
+    )
+
+    return [pscustomobject]@{
+        category          = 'npm'
+        registryUrl       = $RegistryUrl
+        nodeInstallDir    = $NodeInstallDir
+        npmrc             = (Join-Path $NodeInstallDir 'node_modules\npm\npmrc')
+        npmrcChanged      = $NpmrcChanged
+        viewSpec          = $Spec
+        ghostName         = $GhostName
+        ghostElapsedSec   = $GhostElapsedSec
+        configGetRegistry = $ConfigGetRegistry
+        registryOk        = $true
+        bun               = $BunReport
+        at                = $At
+    }
+}
+
 function Invoke-OSyncNpmApply {
     [CmdletBinding()]
     param(
@@ -446,12 +512,16 @@ function Invoke-OSyncNpmApply {
     # <stateDir>\verdaccio; a running service's data dir must never be /MIR'd.
     $localCopy = Join-Path $Config.stateDir 'verdaccio'
     $manageTask = (-not $SkipVerdaccioTask) -and [string]::IsNullOrWhiteSpace($VerdaccioEndpoint)
+    $taskState = $null
     if ($manageTask) {
         $taskState = Get-OSyncVerdaccioTaskState -TaskName $VerdaccioTaskName
-        if ($null -eq $taskState) {
-            throw "Invoke-OSyncNpmApply: scheduled task '$VerdaccioTaskName' was not found - it is registered by Install-OfflineBootstrap (plan todo 12) / Register-SyncTasks (todo 17). For QA against a manually-started Verdaccio pass -SkipVerdaccioTask."
-        }
-        if ($taskState -eq 'Running') {
+    }
+    $taskPlan = Get-ONpmApplyTaskPlan -ManageTask $manageTask -TaskState $taskState
+    if ($taskPlan.TaskMissing) {
+        throw "Invoke-OSyncNpmApply: scheduled task '$VerdaccioTaskName' was not found - it is registered by Install-OfflineBootstrap (plan todo 12) / Register-SyncTasks (todo 17). For QA against a manually-started Verdaccio pass -SkipVerdaccioTask."
+    }
+    if ($manageTask) {
+        if ($taskPlan.StopBeforeCopy) {
             Stop-OSyncVerdaccioTask -TaskName $VerdaccioTaskName
             Write-OSyncLog -Category 'npm' -Level Info -Message "stopped task '$VerdaccioTaskName' (strict order: stop -> copy -> start)." -Config $Config | Out-Null
             # Wait for the port to be released so the /MIR never races the
@@ -622,32 +692,15 @@ function Invoke-OSyncNpmApply {
 
     # --- 5. state.npm = { registryOk: $true, at } ---
     $state = Get-OSyncState -Category 'npm' -Config $Config
-    if ($null -eq $state['npm'] -or $state['npm'] -isnot [System.Collections.IDictionary]) {
-        $state['npm'] = [ordered]@{}
-    }
     $at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $state['npm']['registryOk'] = $true
-    $state['npm']['at'] = $at
-    if ($bunRan) {
-        $state['npm']['bun'] = [ordered]@{ bunOk = $true; at = $at }
-    }
+    $state['npm'] = Merge-ONpmApplyStateNpm -CurrentNpm $state['npm'] -BunRan $bunRan -At $at
     Save-OSyncState -Category 'npm' -State $state -Config $Config | Out-Null
     Write-OSyncLog -Category 'npm' -Level Info -Message "state.npm = { registryOk: true, at: $at }." -Config $Config | Out-Null
 
     Write-OSyncLog -Category 'npm' -Level Info -Message "npm apply done (registry $registryUrl OK)." -Config $Config | Out-Null
 
-    return [pscustomobject]@{
-        category          = 'npm'
-        registryUrl       = $registryUrl
-        nodeInstallDir    = $nodeInstallDir
-        npmrc             = (Join-Path $nodeInstallDir 'node_modules\npm\npmrc')
-        npmrcChanged      = $npmrcChanged
-        viewSpec          = $spec
-        ghostName         = $ghost
-        ghostElapsedSec   = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
-        configGetRegistry = $cfgValue
-        registryOk        = $true
-        bun               = $bunReport
-        at                = $at
-    }
+    return (New-ONpmApplyReport -RegistryUrl $registryUrl -NodeInstallDir $nodeInstallDir `
+        -NpmrcChanged $npmrcChanged -Spec $spec -GhostName $ghost `
+        -GhostElapsedSec ([Math]::Round($sw.Elapsed.TotalSeconds, 2)) -ConfigGetRegistry $cfgValue `
+        -BunReport $bunReport -At $at)
 }

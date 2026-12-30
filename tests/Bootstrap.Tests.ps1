@@ -85,7 +85,7 @@ Describe 'Bootstrap: repository-integrity subset precondition' {
         }
     }
 
-    It 'passes when every required category is OK and disables skip npm' {
+    It 'passes when every required category is OK and disables skip npm' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-ok'
         & $script:NewRepo $repo @('runtime', 'winget')      # no npm dir at all
         $cfg = & $script:NewConfig (Join-Path $TestDrive 's1') @{ categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $false; dotfiles = $true } }
@@ -97,7 +97,7 @@ Describe 'Bootstrap: repository-integrity subset precondition' {
         $result.Categories['winget'].Status | Should -Be 'OK'
     }
 
-    It 'throws when a required category manifest is Missing' {
+    It 'throws when a required category manifest is Missing' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-bad'
         & $script:NewRepo $repo @('runtime', 'winget')
         # Corrupt files.json AFTER publishing -> winget Missing.
@@ -110,7 +110,7 @@ Describe 'Bootstrap: repository-integrity subset precondition' {
         $err | Should -BeLike '*winget*'
     }
 
-    It 'throws when the trust root is invalid' {
+    It 'throws when the trust root is invalid' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-invalid'
         New-Item -ItemType Directory -Path $repo -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $repo 'index.json'), 'not json{')
@@ -122,11 +122,18 @@ Describe 'Bootstrap: repository-integrity subset precondition' {
         $err | Should -BeLike '*INVALID*'
     }
 
-    It 'work copy: copies only required categories and re-verifies hashes' {
+    It 'work copy: copies only required categories and re-verifies hashes' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-wc'
         & $script:NewRepo $repo @('runtime', 'winget', 'npm')
         $cfg = & $script:NewConfig (Join-Path $TestDrive 's4') @{ categories = [pscustomobject]@{ winget = $true; pip = $true; npm = $false; dotfiles = $true } }
 
+        # In-process stand-in for robocopy so this unit test spawns no external process.
+        Mock Invoke-OSyncRobocopy {
+            param($Source, $Destination)
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
+            return 1
+        }
         $bw = New-OSyncBootstrapWorkCopy -Config $cfg -RepoRoot $repo -ExportedAtUtc '20260907T000000Z'
 
         (Test-Path -LiteralPath (Join-Path $bw 'runtime') -PathType Container) | Should -Be $true
@@ -135,10 +142,16 @@ Describe 'Bootstrap: repository-integrity subset precondition' {
         Test-OSyncBootstrapWorkCopy -Bw $bw | Should -Be $true
     }
 
-    It 'work copy re-verification fails after a file is tampered' {
+    It 'work copy re-verification fails after a file is tampered' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-wc2'
         & $script:NewRepo $repo @('runtime', 'winget')
         $cfg = & $script:NewConfig (Join-Path $TestDrive 's5')
+        Mock Invoke-OSyncRobocopy {
+            param($Source, $Destination)
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+            Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
+            return 1
+        }
         $bw = New-OSyncBootstrapWorkCopy -Config $cfg -RepoRoot $repo -ExportedAtUtc '20260907T010000Z'
 
         [System.IO.File]::WriteAllBytes((Join-Path $bw 'runtime\appinstaller\VC_redist.x64.exe'), [byte[]]@(9, 9, 9))
@@ -182,13 +195,13 @@ Describe 'Bootstrap: step 0 - VC++ runtime detection and exit-code policy' {
         }
     }
 
-    It 'skips when the VC runtime registry key is present' {
+    It 'skips when the VC runtime registry key is present' -Tag Fast {
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'v0')
         $s = Invoke-OSyncBootstrapStepVcRuntime -Config $cfg -Root $TestDrive -VcRuntimePresent $true
         $s.Status | Should -Be 'skipped'
     }
 
-    It 'WhatIf reports the planned install and runs nothing' {
+    It 'WhatIf reports the planned install and runs nothing' -Tag Fast {
         $root = Join-Path $TestDrive 'w-root'
         New-Item -ItemType Directory -Path (Join-Path $root 'runtime\appinstaller') -Force | Out-Null
         [System.IO.File]::WriteAllBytes((Join-Path $root 'runtime\appinstaller\VC_redist.x64.exe'), [byte[]]@(1))
@@ -198,7 +211,7 @@ Describe 'Bootstrap: step 0 - VC++ runtime detection and exit-code policy' {
         $s.Message | Should -BeLike '*WhatIf*'
     }
 
-    It 'accepts exit codes 0, 3010 and 1638 as success' {
+    It 'accepts exit codes 0, 3010 and 1638 as success' -Tag Medium {
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'v2')
         foreach ($code in @(0, 3010, 1638)) {
             $fake = Join-Path $TestDrive ("redist-{0}.cmd" -f $code)
@@ -209,7 +222,7 @@ Describe 'Bootstrap: step 0 - VC++ runtime detection and exit-code policy' {
         }
     }
 
-    It 'fails (throws) on a non-acceptable exit code' {
+    It 'fails (throws) on a non-acceptable exit code' -Tag Medium {
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'v3')
         $fake = Join-Path $TestDrive 'redist-bad.cmd'
         & $script:NewRedistCmd $fake 5
@@ -247,7 +260,7 @@ Describe 'Bootstrap: step 1 - App Installer detect-only (winget.exe presence)' {
         }
     }
 
-    It 'step 1 records winget.exe into state when resolvable (no pieces installed)' {
+    It 'step 1 records winget.exe into state when resolvable (no pieces installed)' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'p1'
         $cfg = & $script:NewConfig $stateDir
         Mock Resolve-OSyncWingetExePath { return 'C:\fake\winget.exe' }
@@ -261,7 +274,7 @@ Describe 'Bootstrap: step 1 - App Installer detect-only (winget.exe presence)' {
         $state.wingetExePath | Should -Be 'C:\fake\winget.exe'
     }
 
-    It 'step 1 WhatIf resolves nothing and records nothing' {
+    It 'step 1 WhatIf resolves nothing and records nothing' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'p2'
         $cfg = & $script:NewConfig $stateDir
         $script:resolveCount = 0
@@ -274,7 +287,7 @@ Describe 'Bootstrap: step 1 - App Installer detect-only (winget.exe presence)' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'state\system-state.json')) | Should -Be $false
     }
 
-    It 'step 1 throws explicitly when winget.exe cannot be resolved' {
+    It 'step 1 throws explicitly when winget.exe cannot be resolved' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'p3'
         $cfg = & $script:NewConfig $stateDir
         Mock Resolve-OSyncWingetExePath { return $null }
@@ -324,19 +337,19 @@ Describe 'Bootstrap: step 2 - LocalManifestFiles enable detection' {
         }
     }
 
-It 'detects enabled via adminSettings.LocalManifestFiles (real export casing)' {
+It 'detects enabled via adminSettings.LocalManifestFiles (real export casing)' -Tag Medium {
         $fake = Join-Path $TestDrive 'wg1.cmd'
         & $script:NewFakeWinget $fake '{"adminSettings":{"LocalManifestFiles":true}}'
         Test-OSyncWingetLocalManifestEnabled -WingetExe $fake | Should -Be $true
     }
 
-    It 'detects enabled case-insensitively (lowercase key also works)' {
+    It 'detects enabled case-insensitively (lowercase key also works)' -Tag Medium {
         $fake = Join-Path $TestDrive 'wg1b.cmd'
         & $script:NewFakeWinget $fake '{"adminSettings":{"localManifestFiles":true}}'
         Test-OSyncWingetLocalManifestEnabled -WingetExe $fake | Should -Be $true
     }
 
-    It 'returns false when the setting is disabled or absent' {
+    It 'returns false when the setting is disabled or absent' -Tag Medium {
         $fake = Join-Path $TestDrive 'wg2.cmd'
         & $script:NewFakeWinget $fake '{"adminSettings":{"LocalManifestFiles":false}}'
         Test-OSyncWingetLocalManifestEnabled -WingetExe $fake | Should -Be $false
@@ -345,7 +358,7 @@ It 'detects enabled via adminSettings.LocalManifestFiles (real export casing)' {
         Test-OSyncWingetLocalManifestEnabled -WingetExe $fake2 | Should -Be $false
     }
 
-    It 'enable verifies via export and aborts when ineffective' {
+    It 'enable verifies via export and aborts when ineffective' -Tag Medium {
         # The enable native call needs a runnable fake; the verify step is
         # mocked to simulate the export outcome.
         $fake = Join-Path $TestDrive 'wg-enable.cmd'
@@ -361,7 +374,7 @@ It 'detects enabled via adminSettings.LocalManifestFiles (real export casing)' {
         $err | Should -BeLike '*admin_settings*'
     }
 
-    It 'step 2 skips the admin enable when already enabled (QA exemption) and skips the SYSTEM one-shot when its marker exists' {
+    It 'step 2 skips the admin enable when already enabled (QA exemption) and skips the SYSTEM one-shot when its marker exists' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lm2'
         $cfg = & $script:NewConfig $stateDir
         Mock Test-OSyncWingetLocalManifestEnabled { return $true }
@@ -374,25 +387,28 @@ It 'detects enabled via adminSettings.LocalManifestFiles (real export casing)' {
         $s.Message | Should -BeLike '*already enabled*'
     }
 
-    It 'SYSTEM one-shot: WhatIf registers nothing' {
+    It 'SYSTEM one-shot: WhatIf registers nothing' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lm3'
         $cfg = & $script:NewConfig $stateDir
-        $script:regCount = 0
-        Mock Register-ScheduledTask { $script:regCount++ }
-        Mock Start-ScheduledTask { }
-        Mock Get-ScheduledTask { return $null }
+        Mock Register-ScheduledTask { throw 'must not register in WhatIf' }
+        Mock Start-ScheduledTask { throw 'must not start in WhatIf' }
+        Mock Get-ScheduledTask { throw 'must not query tasks in WhatIf' }
 
         $s = Register-OSyncWingetSettingsSystemOneShot -Config $cfg -WingetExe 'C:\fake\winget.exe' -TaskName 'PakageSync-WingetSettings-QA' -WhatIf
         $s.Status | Should -Be 'done'
         $s.Message | Should -BeLike '*WhatIf*'
-        $script:regCount | Should -Be 0
+        Should -Invoke Register-ScheduledTask -Times 0 -Scope It
+        Should -Invoke Start-ScheduledTask -Times 0 -Scope It
+        Should -Invoke Get-ScheduledTask -Times 0 -Scope It
+        (Test-Path -LiteralPath (Join-Path $stateDir 'bin\enable-winget-localmanifest.ps1')) | Should -Be $false
     }
 
-    It 'SYSTEM one-shot registers, runs and reports a missing marker as a warning' {
+    It 'SYSTEM one-shot registers, runs and reports a missing marker as a warning' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lm4'
         $cfg = & $script:NewConfig $stateDir
-        $script:regCount = 0
-        Mock Register-ScheduledTask { $script:regCount++ }
+        # Register/Start/Get are mocked (no task-service writes); New-ScheduledTask*
+        # only build in-process CIM objects and are safe to run unmocked.
+        Mock Register-ScheduledTask { }
         Mock Start-ScheduledTask { }
         # Task self-deletes immediately: Get-ScheduledTask always returns $null.
         Mock Get-ScheduledTask { return $null }
@@ -400,9 +416,13 @@ It 'detects enabled via adminSettings.LocalManifestFiles (real export casing)' {
         $warning = $null
         $s = Register-OSyncWingetSettingsSystemOneShot -Config $cfg -WingetExe 'C:\fake\winget.exe' -TaskName 'PakageSync-WingetSettings-QA' -WarningVariable warning
 
-        $script:regCount | Should -Be 1
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -Scope It
+        Should -Invoke Start-ScheduledTask -Times 1 -Exactly -Scope It
         $s.Status | Should -Be 'done'
         $s.Data.Leftover | Should -Be $false
+        $s.Data.MarkerOk | Should -Be $false
+        ($warning | Out-String) | Should -BeLike '*marker*'
+        ($warning | Out-String) | Should -BeLike '*not created*'
         (Test-Path -LiteralPath (Join-Path $stateDir 'bin\enable-winget-localmanifest.ps1')) | Should -Be $true
     }
 }
@@ -449,7 +469,7 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         }
     }
 
-    It 'installs each runtime entry with --scope machine on the first (and only) call; exit 0 = ok and python/node paths are recorded' {
+    It 'installs each runtime entry with --scope machine on the first (and only) call; exit 0 = ok and python/node paths are recorded' -Tag Fast {
         $root = Join-Path $TestDrive 'r1'
         & $script:NewWork $root
         $stateDir = Join-Path $TestDrive 'r1state'
@@ -477,7 +497,7 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         $state.nodeExePath | Should -Be 'C:\Program Files\nodejs\node.exe'
     }
 
-    It 'keeps --scope machine even when a legacy config still carries winget.scope=user' {
+    It 'keeps --scope machine even when a legacy config still carries winget.scope=user' -Tag Fast {
         $root = Join-Path $TestDrive 'r1b'
         & $script:NewWork $root
         $stateDir = Join-Path $TestDrive 'r1bstate'
@@ -499,12 +519,17 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         ($script:capturedArgs -join ' ') | Should -Not -BeLike '*--scope user*'
     }
 
-    It 'a satisfied (non-zero) exit code in WingetSatisfiedExitCodes is ok' {
+    It 'default WingetSatisfiedExitCodes treats exit 0 as satisfied and other non-zero codes as failed' -Tag Fast {
+        # Winget.Common.ps1 contract: $script:WingetSatisfiedExitCodes = @(0).
+        # Test the real constant contract without mutating production state.
+        @($script:WingetSatisfiedExitCodes).Count | Should -Be 1
+        $script:WingetSatisfiedExitCodes[0] | Should -Be 0
+        $script:WingetSuccessfulInstallExitCodes | Should -Contain 0
+
         $root = Join-Path $TestDrive 'r2'
         & $script:NewWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'r2state')
-        $script:WingetSatisfiedExitCodes = @(0, -1978273215)
-        $script:mockExit = -1978273215
+        $script:mockExit = 0
         Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
         Mock Stop-OSyncHttpServer { }
         Mock Invoke-OSyncWingetInstall { return [pscustomobject]@{ ExitCode = $script:mockExit; TimedOut = $false; Output = 'mocked' } }
@@ -513,9 +538,16 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
 
         $s = Invoke-OSyncBootstrapStepRuntimeWinget -Config $cfg -Root $root -WingetExe 'C:\fake\winget.exe'
         $s.Status | Should -Be 'done'
+
+        # -1978273215 (0x8A150011) is NOT in the default constants -> must fail.
+        $script:mockExit = -1978273215
+        $err = $null
+        try { Invoke-OSyncBootstrapStepRuntimeWinget -Config $cfg -Root $root -WingetExe 'C:\fake\winget.exe' | Out-Null } catch { $err = $_.Exception.Message }
+        $err | Should -Not -BeNullOrEmpty
+        $err | Should -BeLike '*FAILED*'
     }
 
-    It 'any other non-zero exit code fails the step (throws)' {
+    It 'any other non-zero exit code fails the step (throws)' -Tag Fast {
         $root = Join-Path $TestDrive 'r3'
         & $script:NewWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'r3state')
@@ -530,22 +562,21 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         $err | Should -BeLike '*FAILED*'
     }
 
-    It 'fails fast on a port-coupling mismatch before the server starts' {
+    It 'fails fast on a port-coupling mismatch before the server starts' -Tag Fast {
         $root = Join-Path $TestDrive 'r4'
         & $script:NewWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'r4state')
         Mock Get-OSyncWingetPortMismatch { return 'http://127.0.0.1:9999/x.msi' }
-        $serverCalled = $false
-        Mock Start-OSyncHttpServer { $serverCalled = $true; return [pscustomobject]@{ IsStopped = $false } }
+        Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
 
         $err = $null
         try { Invoke-OSyncBootstrapStepRuntimeWinget -Config $cfg -Root $root -WingetExe 'C:\fake\winget.exe' | Out-Null } catch { $err = $_.Exception.Message }
         $err | Should -Not -BeNullOrEmpty
         $err | Should -BeLike '*port-coupling*'
-        $serverCalled | Should -Be $false
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
     }
 
-    It 'skips when runtime-winget.txt is empty' {
+    It 'skips when runtime-winget.txt is empty' -Tag Fast {
         $root = Join-Path $TestDrive 'r5'
         & $script:NewWork $root @()
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'r5state')
@@ -553,7 +584,7 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         $s.Status | Should -Be 'skipped'
     }
 
-    It 'throws when a tool that was supposed to be installed does not resolve' {
+    It 'throws when a tool that was supposed to be installed does not resolve' -Tag Fast {
         $root = Join-Path $TestDrive 'r6'
         & $script:NewWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'r6state')
@@ -570,17 +601,16 @@ Describe 'Bootstrap: step 3 - runtime winget exit-code policy and PATH recording
         $err | Should -BeLike '*python.exe*'
     }
 
-    It 'WhatIf starts no server and records nothing' {
+    It 'WhatIf starts no server and records nothing' -Tag Fast {
         $root = Join-Path $TestDrive 'r7'
         & $script:NewWork $root
         $stateDir = Join-Path $TestDrive 'r7state'
         $cfg = & $script:NewConfig $stateDir
-        $serverCalled = $false
-        Mock Start-OSyncHttpServer { $serverCalled = $true; return [pscustomobject]@{ IsStopped = $false } }
+        Mock Start-OSyncHttpServer { return [pscustomobject]@{ IsStopped = $false } }
 
         $s = Invoke-OSyncBootstrapStepRuntimeWinget -Config $cfg -Root $root -WingetExe 'C:\fake\winget.exe' -WhatIf
         $s.Status | Should -Be 'done'
-        $serverCalled | Should -Be $false
+        Should -Invoke Start-OSyncHttpServer -Times 0 -Scope It
         (Test-Path -LiteralPath (Join-Path $stateDir 'state\system-state.json')) | Should -Be $false
     }
 }
@@ -638,7 +668,21 @@ Describe 'Bootstrap: step 4 - Verdaccio task registration and port wait' {
         }
     }
 
-    It 'seeds local copies, registers the task, starts it and waits for the port' {
+    It 'pure rule: Test-OSyncScheduledTaskActionMatch decides skip vs re-register without mocks' -Tag Fast {
+        $desired = $script:DesiredAction
+        $identical = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = 'c:\NODE\node.exe'; Arguments = $desired.Arguments }) }
+        $diffExe = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = 'C:\stale\node.exe'; Arguments = $desired.Arguments }) }
+        $diffArgs = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = $desired.Execute; Arguments = '--stale' }) }
+        $noActions = [pscustomobject]@{ Actions = @() }
+
+        Test-OSyncScheduledTaskActionMatch -ExistingTask $identical -DesiredAction $desired | Should -Be $true
+        Test-OSyncScheduledTaskActionMatch -ExistingTask $diffExe -DesiredAction $desired | Should -Be $false
+        Test-OSyncScheduledTaskActionMatch -ExistingTask $diffArgs -DesiredAction $desired | Should -Be $false
+        Test-OSyncScheduledTaskActionMatch -ExistingTask $noActions -DesiredAction $desired | Should -Be $false
+        Test-OSyncScheduledTaskActionMatch -ExistingTask $null -DesiredAction $desired | Should -Be $false
+    }
+
+    It 'seeds local copies, registers the task, starts it and waits for the port' -Tag Fast {
         $root = Join-Path $TestDrive 'n1'
         & $script:NewNpmWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'n1state') 4876
@@ -654,23 +698,23 @@ Describe 'Bootstrap: step 4 - Verdaccio task registration and port wait' {
         }
         Mock Get-OSyncVerdaccioTaskAction { return $script:DesiredAction }
         Mock Get-ScheduledTask { return $null }                    # not registered yet
-        $script:regCount = 0
-        Mock Register-ScheduledTask { $script:regCount++ }
+        Mock Register-ScheduledTask { }
         Mock Start-ScheduledTask { }
         Mock Test-OSyncPortListening { return $false }
-        Mock Wait-OSyncPortListening { param($Port) $script:waitedPort = $Port; return $true }
+        Mock Wait-OSyncPortListening { param($Port) return $true }
 
         $s = Invoke-OSyncBootstrapStepNpm -Config $cfg -Root $root -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
 
         $s.Status | Should -Be 'done'
-        $script:regCount | Should -Be 1
-        $script:waitedPort | Should -Be 4876
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -Scope It -ParameterFilter { $TaskName -eq 'PakageSync-Verdaccio-QA' }
+        Should -Invoke Start-ScheduledTask -Times 1 -Exactly -Scope It
+        Should -Invoke Wait-OSyncPortListening -Times 1 -Exactly -Scope It -ParameterFilter { $Port -eq 4876 }
         $script:robocopyCalls.Count | Should -Be 2
         $script:robocopyCalls[0] | Should -BeLike '*verdaccio-bin'
         $script:robocopyCalls[1] | Should -BeLike '*verdaccio'
     }
 
-    It 'skips registration when a task with the identical action already exists' {
+    It 'skips registration when an existing task matches the desired action' -Tag Fast {
         $root = Join-Path $TestDrive 'n2'
         & $script:NewNpmWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'n2state') 4873
@@ -679,37 +723,18 @@ Describe 'Bootstrap: step 4 - Verdaccio task registration and port wait' {
         Mock Get-ScheduledTask {
             return [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = $script:DesiredAction.Execute; Arguments = $script:DesiredAction.Arguments }) }
         }
-        $script:regCount = 0
-        Mock Register-ScheduledTask { $script:regCount++ }
+        Mock Register-ScheduledTask { }
         Mock Start-ScheduledTask { }
         Mock Test-OSyncPortListening { return $false }
         Mock Wait-OSyncPortListening { return $true }
 
         $s = Invoke-OSyncBootstrapStepNpm -Config $cfg -Root $root -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
         $s.Status | Should -Be 'done'
-        $script:regCount | Should -Be 0
+        Should -Invoke Register-ScheduledTask -Times 0 -Scope It
+        Should -Invoke Start-ScheduledTask -Times 1 -Exactly -Scope It
     }
 
-    It 're-registers when the task action changed' {
-        $root = Join-Path $TestDrive 'n3'
-        & $script:NewNpmWork $root
-        $cfg = & $script:NewConfig (Join-Path $TestDrive 'n3state') 4873
-        & $script:SeedRobocopyMock
-        Mock Get-OSyncVerdaccioTaskAction { return $script:DesiredAction }
-        Mock Get-ScheduledTask {
-            return [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = 'C:\stale\node.exe'; Arguments = '--stale' }) }
-        }
-        $script:regCount = 0
-        Mock Register-ScheduledTask { $script:regCount++ }
-        Mock Start-ScheduledTask { }
-        Mock Test-OSyncPortListening { return $false }
-        Mock Wait-OSyncPortListening { return $true }
-
-        $s = Invoke-OSyncBootstrapStepNpm -Config $cfg -Root $root -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
-        $script:regCount | Should -Be 1
-    }
-
-    It 'throws when the port is already occupied' {
+    It 'throws when the port is already occupied and never starts the task' -Tag Fast {
         $root = Join-Path $TestDrive 'n4'
         & $script:NewNpmWork $root
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'n4state') 4873
@@ -719,14 +744,17 @@ Describe 'Bootstrap: step 4 - Verdaccio task registration and port wait' {
         Mock Register-ScheduledTask { }
         Mock Start-ScheduledTask { }
         Mock Test-OSyncPortListening { return $true }
+        Mock Wait-OSyncPortListening { return $true }
 
         $err = $null
         try { Invoke-OSyncBootstrapStepNpm -Config $cfg -Root $root -VerdaccioTaskName 'PakageSync-Verdaccio-QA' | Out-Null } catch { $err = $_.Exception.Message }
         $err | Should -Not -BeNullOrEmpty
         $err | Should -BeLike '*already in use*'
+        Should -Invoke Start-ScheduledTask -Times 0 -Scope It
+        Should -Invoke Wait-OSyncPortListening -Times 0 -Scope It
     }
 
-    It 'throws when verdaccio-b.yml fails the offline assertion' {
+    It 'throws when verdaccio-b.yml fails the offline assertion' -Tag Fast {
         $root = Join-Path $TestDrive 'n5'
         $npmDir = Join-Path $root 'npm'
         New-Item -ItemType Directory -Path $npmDir -Force | Out-Null
@@ -788,7 +816,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         }
     }
 
-    It 'gate: skips (never fails) when the bun payload is absent from the work copy' {
+    It 'gate: skips (never fails) when the bun payload is absent from the work copy' -Tag Fast {
         $root = Join-Path $TestDrive 'bun-root-absent'
         & $script:NewBunRoot $root -WithPayload $false
         $stateDir = Join-Path $TestDrive 'bun-state-absent'
@@ -801,7 +829,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $s.Message | Should -BeLike '*payload absent*'
     }
 
-    It 'gate: skips when the npm category is disabled even with the payload present' {
+    It 'gate: skips when the npm category is disabled even with the payload present' -Tag Fast {
         $root = Join-Path $TestDrive 'bun-root-npmoff'
         & $script:NewBunRoot $root
         $stateDir = Join-Path $TestDrive 'bun-state-npmoff'
@@ -813,7 +841,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $s.Message | Should -BeLike '*npm category disabled*'
     }
 
-    It 'happy path: lands bun.exe (never bun.zip), appends the PATH entry, sets BUN_CONFIG_REGISTRY and verifies the version' {
+    It 'happy path: lands bun.exe (never bun.zip), appends the PATH entry, sets BUN_CONFIG_REGISTRY and verifies the version' -Tag Fast {
         $root = Join-Path $TestDrive 'bun-root-ok'
         & $script:NewBunRoot $root -Version '1.4.2'
         $stateDir = Join-Path $TestDrive 'bun-state-ok'
@@ -835,7 +863,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $s.Data.Version | Should -Be '1.4.2'
     }
 
-    It 'PATH idempotency: an already-present entry returns $false and writes nothing (case-insensitive, trimmed)' {
+    It 'PATH idempotency: an already-present entry returns $false and writes nothing (case-insensitive, trimmed)' -Tag Fast {
         $script:envWrites = @()
         Mock Set-OSyncMachineEnvVar { param($Name, $Value) $script:envWrites += "$Name=$Value" }
 
@@ -845,7 +873,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $script:envWrites.Count | Should -Be 0
     }
 
-    It 'PATH idempotency: an absent entry returns $true and appends without trailing/leading artifacts' {
+    It 'PATH idempotency: an absent entry returns $true and appends without trailing/leading artifacts' -Tag Fast {
         $script:envWrites = @()
         Mock Set-OSyncMachineEnvVar { param($Name, $Value) $script:envWrites += "$Name=$Value" }
 
@@ -856,7 +884,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $script:envWrites[0] | Should -Be 'Path=C:\Windows;C:\bun'
     }
 
-    It "PATH idempotency: an empty machine PATH appends the bare entry (no leading ';')" {
+    It "PATH idempotency: an empty machine PATH appends the bare entry (no leading ';')" -Tag Fast {
         $script:envWrites = @()
         Mock Set-OSyncMachineEnvVar { param($Name, $Value) $script:envWrites += "$Name=$Value" }
 
@@ -867,7 +895,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $script:envWrites[0] | Should -Be 'Path=C:\bun'
     }
 
-    It 'version mismatch between bun --version and version.txt throws naming step 4.5-bun' {
+    It 'version mismatch between bun --version and version.txt throws naming step 4.5-bun' -Tag Fast {
         $root = Join-Path $TestDrive 'bun-root-mismatch'
         & $script:NewBunRoot $root -Version '1.4.2'
         $stateDir = Join-Path $TestDrive 'bun-state-mismatch'
@@ -884,7 +912,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         $err | Should -BeLike "*'1.4.2'*"
     }
 
-    It 'WhatIf reports the planned actions with zero changes (no copy, no PATH/env writes)' {
+    It 'WhatIf reports the planned actions with zero changes (no copy, no PATH/env writes)' -Tag Fast {
         $root = Join-Path $TestDrive 'bun-root-wi'
         & $script:NewBunRoot $root
         $stateDir = Join-Path $TestDrive 'bun-state-wi'
@@ -904,7 +932,7 @@ Describe 'Bootstrap: step 4.5 - bun runtime landing' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'bun')) | Should -Be $false
     }
 
-    It 'step 5 layout WhatIf and the stateDir skeleton both include the bun dir (SystemAdminsRead)' {
+    It 'step 5 layout WhatIf and the stateDir skeleton both include the bun dir (SystemAdminsRead)' -Tag Fast {
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'bun-layout-wi')
         $s = Invoke-OSyncBootstrapStepStateDirLayout -Config $cfg -WhatIf
         $s.Status | Should -Be 'done'
@@ -944,29 +972,58 @@ Describe 'Bootstrap: step 5 - stateDir layout and ACLs' {
         }
     }
 
-    It 'creates the full subdir layout with owner checks passing' {
+    It 'creates the full subdir layout with owner checks passing and per-dir ACL policies' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'l1'
-        $cfg = & $script:NewConfig $stateDir
+        # Non-existent repoRoot skips the read-only icacls repoRoot check too.
+        $cfg = & $script:NewConfig $stateDir (Join-Path $TestDrive 'l1-no-such-repo')
+        Mock Test-OSyncTrustedDirOwner { return $true }
+        Mock Invoke-OSyncBootstrapGrantAcl { }
+
         $s = Invoke-OSyncBootstrapStepStateDirLayout -Config $cfg
+
         $s.Status | Should -Be 'done'
         foreach ($sub in @('state', 'run', 'bin', 'work', 'verdaccio', 'verdaccio-bin', 'bun')) {
             (Test-Path -LiteralPath (Join-Path $stateDir $sub) -PathType Container) | Should -Be $true
         }
         (Test-Path -LiteralPath (Join-Path $stateDir 'run\logs') -PathType Container) | Should -Be $true
+
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 8 -Exactly -Scope It
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'state') -and $Policy -eq 'SystemAdminsRead' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'run') -and $Policy -eq 'UsersModify' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'run\logs') -and $Policy -eq 'UsersModify' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'bin') -and $Policy -eq 'SystemAdminsRWUsersRX' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'work') -and $Policy -eq 'SystemAdminsRead' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'verdaccio') -and $Policy -eq 'SystemAdminsRead' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'verdaccio-bin') -and $Policy -eq 'SystemAdminsRead' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq (Join-Path $stateDir 'bun') -and $Policy -eq 'SystemAdminsRead' }
     }
 
-    It 'WhatIf creates nothing' {
+    It 'WhatIf creates nothing' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'l2'
         $cfg = & $script:NewConfig $stateDir
+        Mock Invoke-OSyncBootstrapGrantAcl { throw 'must not harden ACLs in WhatIf' }
         $s = Invoke-OSyncBootstrapStepStateDirLayout -Config $cfg -WhatIf
         $s.Status | Should -Be 'done'
         (Test-Path -LiteralPath $stateDir -PathType Container) | Should -Be $false
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 0 -Scope It
     }
 
-    It 'trusted owner gate accepts dirs owned by an administrator' {
+    It 'trusted owner gate accepts SYSTEM / Administrators / admin-group SIDs and rejects other owners' -Tag Fast {
         $dir = Join-Path $TestDrive 'owner-ok'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+        # Direct SID seam: independent of which account runs the test host.
+        Test-OSyncTrustedDirOwner -Dir $dir -OwnerSid 'S-1-5-18' | Should -Be $true
+        Test-OSyncTrustedDirOwner -Dir $dir -OwnerSid 'S-1-5-32-544' | Should -Be $true
+
+        Mock Get-LocalGroupMember { return @([pscustomobject]@{ SID = 'S-1-5-21-100200300-1001' }) }
+        Test-OSyncTrustedDirOwner -Dir $dir -OwnerSid 'S-1-5-21-100200300-1001' | Should -Be $true
+        Test-OSyncTrustedDirOwner -Dir $dir -OwnerSid 'S-1-5-21-100200300-9999' | Should -Be $false
+
+        # Default Get-Acl path (BUILTIN\Administrators resolves locally to S-1-5-32-544).
+        Mock Get-Acl { return [pscustomobject]@{ Owner = 'BUILTIN\Administrators' } }
         Test-OSyncTrustedDirOwner -Dir $dir | Should -Be $true
+        Should -Invoke Get-Acl -Times 1 -Exactly -Scope It
     }
 }
 
@@ -981,82 +1038,110 @@ Describe 'Bootstrap: GrantAcl hardening verification (B-side incident 2026-09)' 
         $script:PassAcl = { param($Dir, $Policy) }
     }
 
-    It 'throws when icacls exits non-zero' {
+    It 'throws when icacls exits non-zero' -Tag Fast {
         $dir = Join-Path $TestDrive 'ga1'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        # -IcaclsInvoker seam: emits output and sets $LASTEXITCODE via
-        # cmd.exe /c exit N (no .cmd echo / codepage pitfalls, CJK-safe).
-        $invoker = { param($Dir, $Policy) 'A real failure happened.'; & cmd.exe /c exit 5 }
+        # Pure in-process invoker seam: $global:LASTEXITCODE is what production
+        # reads after `& $IcaclsInvoker` (no cmd.exe / subprocess needed).
+        $invoker = { param($Dir, $Policy) $global:LASTEXITCODE = 5; 'A real failure happened.' }
 
         $err = $null
-        try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+        try {
+            try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+        }
+        finally { $global:LASTEXITCODE = 0 }
         $err | Should -Not -BeNullOrEmpty
         $err | Should -BeLike "*$dir*"
         $err | Should -BeLike '*not elevated*'
     }
 
-    It 'throws when icacls returns 0 but the output contains "Access is denied" (B-side incident)' {
+    It 'throws when icacls returns 0 but the output contains "Access is denied" (B-side incident)' -Tag Fast {
         $dir = Join-Path $TestDrive 'ga2'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        $invoker = { param($Dir, $Policy) 'Access is denied.'; & cmd.exe /c exit 0 }
+        $invoker = { param($Dir, $Policy) $global:LASTEXITCODE = 0; 'Access is denied.' }
 
         $err = $null
-        try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+        try {
+            try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+        }
+        finally { $global:LASTEXITCODE = 0 }
         $err | Should -Not -BeNullOrEmpty
         $err | Should -BeLike '*denied*'
         $err | Should -BeLike '*not elevated*'
     }
 
-    It 'throws when icacls output contains the localized Chinese denial text' {
+    It 'throws when icacls output contains the localized Chinese denial text' -Tag Fast {
         $dir = Join-Path $TestDrive 'ga3'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        $invoker = { param($Dir, $Policy) '拒绝访问。'; & cmd.exe /c exit 0 }
+        $invoker = { param($Dir, $Policy) $global:LASTEXITCODE = 0; '拒绝访问。' }
 
         $err = $null
-        try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'UsersModify' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+        try {
+            try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'UsersModify' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+        }
+        finally { $global:LASTEXITCODE = 0 }
         $err | Should -Not -BeNullOrEmpty
         $err | Should -BeLike '*not elevated*'
     }
 
-    It 'passes when icacls is clean and the read-back seam passes' {
+    It 'passes when icacls is clean and the read-back seam passes' -Tag Fast {
         $dir = Join-Path $TestDrive 'ga4'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        $invoker = { param($Dir, $Policy) 'Successfully processed 1 files.'; & cmd.exe /c exit 0 }
+        $invoker = { param($Dir, $Policy) $global:LASTEXITCODE = 0; 'Successfully processed 1 files.' }
 
-        { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRWUsersRX' -IcaclsInvoker $invoker -AclVerifier $script:PassAcl } | Should -Not -Throw
+        try {
+            { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRWUsersRX' -IcaclsInvoker $invoker -AclVerifier $script:PassAcl } | Should -Not -Throw
+        }
+        finally { $global:LASTEXITCODE = 0 }
     }
 
-    It 'real read-back passes when the directory actually holds the expected grants' {
+    It 'real read-back passes when the directory actually holds the expected grants' -Tag Medium {
         $dir = Join-Path $TestDrive 'rb-ok'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        # Harden the dir for real with the SystemAdminsRead policy. This works
-        # non-elevated because the test process owns the dir (WRITE_DAC), and
-        # it lets the PRODUCTION Get-Acl read-back be exercised for real.
-        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $null = @(& icacls.exe $dir /inheritance:r "/grant:r" "*S-1-5-18:(OI)(CI)F" "/grant:r" "*S-1-5-32-544:(OI)(CI)F" "/grant:r" "*S-1-5-32-545:(OI)(CI)RX" 2>&1)
-        $ErrorActionPreference = $old
-        $invoker = { param($Dir, $Policy) 'Successfully processed 1 files.'; & cmd.exe /c exit 0 }
+        # ACL integration isolated to this TestDrive subdir; ACL is restored in
+        # finally and icacls prep exit code is strictly asserted. Non-elevated
+        # works because the test process owns the dir (WRITE_DAC).
+        $old = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $aclOut = @(& icacls.exe $dir /inheritance:r "/grant:r" "*S-1-5-18:(OI)(CI)F" "/grant:r" "*S-1-5-32-544:(OI)(CI)F" "/grant:r" "*S-1-5-32-545:(OI)(CI)RX" 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because "icacls prep must succeed (output: $($aclOut -join ' '))"
+            $invoker = { param($Dir, $Policy) $global:LASTEXITCODE = 0; 'Successfully processed 1 files.' }
 
-        { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker } | Should -Not -Throw
+            { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker } | Should -Not -Throw
+        }
+        finally {
+            $ErrorActionPreference = 'Continue'
+            $null = @(& icacls.exe $dir /reset 2>&1)
+            $global:LASTEXITCODE = 0
+            $ErrorActionPreference = $old
+        }
     }
 
-    It 'real read-back throws when the directory does NOT hold the expected grants' {
+    It 'real read-back throws when the directory does NOT hold the expected grants' -Tag Medium {
         $dir = Join-Path $TestDrive 'rb-bad'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        # Harden with Users granted R (read) but NOT RX: SystemAdminsRead
-        # requires ReadAndExecute (incl. ExecuteFile), so the real read-back
-        # must catch the gap. Users keep list access, so TestDrive cleanup
-        # (AfterAll re-grant) still works.
-        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $null = @(& icacls.exe $dir /inheritance:r "/grant:r" "*S-1-5-18:(OI)(CI)F" "/grant:r" "*S-1-5-32-544:(OI)(CI)F" "/grant:r" "*S-1-5-32-545:(OI)(CI)R" 2>&1)
-        $ErrorActionPreference = $old
-        $invoker = { param($Dir, $Policy) 'Successfully processed 1 files.'; & cmd.exe /c exit 0 }
+        # Users get R (read) but NOT RX: SystemAdminsRead requires ReadAndExecute,
+        # so the real Get-Acl read-back must reject it. ACL restored in finally.
+        $old = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $aclOut = @(& icacls.exe $dir /inheritance:r "/grant:r" "*S-1-5-18:(OI)(CI)F" "/grant:r" "*S-1-5-32-544:(OI)(CI)F" "/grant:r" "*S-1-5-32-545:(OI)(CI)R" 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because "icacls prep must succeed (output: $($aclOut -join ' '))"
+            $invoker = { param($Dir, $Policy) $global:LASTEXITCODE = 0; 'Successfully processed 1 files.' }
 
-        $err = $null
-        try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
-        $err | Should -Not -BeNullOrEmpty
-        $err | Should -BeLike "*$dir*"
-        $err | Should -BeLike '*probably not elevated*'
+            $err = $null
+            try { Invoke-OSyncBootstrapGrantAcl -Dir $dir -Policy 'SystemAdminsRead' -IcaclsInvoker $invoker | Out-Null } catch { $err = $_.Exception.Message }
+            $err | Should -Not -BeNullOrEmpty
+            $err | Should -BeLike "*$dir*"
+            $err | Should -BeLike '*probably not elevated*'
+        }
+        finally {
+            $ErrorActionPreference = 'Continue'
+            $null = @(& icacls.exe $dir /reset 2>&1)
+            $global:LASTEXITCODE = 0
+            $ErrorActionPreference = $old
+        }
     }
 }
 
@@ -1094,7 +1179,7 @@ Describe 'Bootstrap: step 6 - tool landing (hermetic mocks, never touches C:\Pak
         }
     }
 
-    It 'robocopies the tool, skips config overwrite and places the launcher' {
+    It 'robocopies the tool, skips config overwrite and places the launcher' -Tag Fast {
         $root = Join-Path $TestDrive 't1'
         & $script:NewTool $root
         $stateDir = Join-Path $TestDrive 't1state'
@@ -1106,8 +1191,8 @@ Describe 'Bootstrap: step 6 - tool landing (hermetic mocks, never touches C:\Pak
 
         $script:robocopyArgs = $null
         Mock Invoke-OSyncRobocopy { param($Source, $Destination, $ExtraArgs) $script:robocopyArgs = $ExtraArgs; return 1 }
-        $script:copied = @()
-        Mock Copy-Item { param($LiteralPath, $Destination) $script:copied += "$LiteralPath -> $Destination" }
+        Mock Test-OSyncTrustedDirOwner { return $true }
+        Mock Invoke-OSyncBootstrapGrantAcl { }
 
         $s = Invoke-OSyncBootstrapStepToolLanding -Config $cfg -Root $root -LandingRoot $landing
 
@@ -1115,14 +1200,20 @@ Describe 'Bootstrap: step 6 - tool landing (hermetic mocks, never touches C:\Pak
         $script:robocopyArgs | Should -Contain '/MIR'
         $script:robocopyArgs | Should -Contain '/XD'
         $script:robocopyArgs | Should -Contain 'config'
-        $script:copied.Count | Should -Be 0                    # config already present -> not overwritten
+        Should -Invoke Invoke-OSyncRobocopy -Times 1 -Exactly -Scope It -ParameterFilter { $Destination -eq $landing }
+        # Real Copy-Item: pre-existing config must remain byte-for-byte untouched.
+        ([System.IO.File]::ReadAllText((Join-Path $landing 'config\packagesync.json'))) | Should -Be '{}'
         (Test-Path -LiteralPath (Join-Path $stateDir 'bin\launch-apply.ps1') -PathType Leaf) | Should -Be $true
-        # Landing family hardening created .new/.old siblings.
+        # Landing family hardening created .new/.old siblings and granted each policy.
         (Test-Path -LiteralPath ($landing + '.new') -PathType Container) | Should -Be $true
         (Test-Path -LiteralPath ($landing + '.old') -PathType Container) | Should -Be $true
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 3 -Exactly -Scope It
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq $landing -and $Policy -eq 'SystemAdminsRWUsersRX' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq ($landing + '.new') -and $Policy -eq 'SystemAdminsRWUsersRX' }
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 1 -Exactly -Scope It -ParameterFilter { $Dir -eq ($landing + '.old') -and $Policy -eq 'SystemAdminsRWUsersRX' }
     }
 
-    It 'first-run seeds the landing config from the tool payload' {
+    It 'first-run seeds the landing config from the tool payload' -Tag Fast {
         $root = Join-Path $TestDrive 't2'
         & $script:NewTool $root
         $stateDir = Join-Path $TestDrive 't2state'
@@ -1130,37 +1221,67 @@ Describe 'Bootstrap: step 6 - tool landing (hermetic mocks, never touches C:\Pak
         $landing = Join-Path $TestDrive 't2-landing'
 
         Mock Invoke-OSyncRobocopy { return 1 }
-        $script:copied = @()
-        Mock Copy-Item { param($LiteralPath, $Destination) $script:copied += "$LiteralPath -> $Destination" }
+        Mock Test-OSyncTrustedDirOwner { return $true }
+        Mock Invoke-OSyncBootstrapGrantAcl { }
 
         $s = Invoke-OSyncBootstrapStepToolLanding -Config $cfg -Root $root -LandingRoot $landing
 
         $s.Status | Should -Be 'done'
-        $script:copied.Count | Should -Be 1
-        $script:copied[0] | Should -BeLike '*packagesync.b.json -> *config\packagesync.json'
+        $seeded = Join-Path $landing 'config\packagesync.json'
+        (Test-Path -LiteralPath $seeded -PathType Leaf) | Should -Be $true
+        ([System.IO.File]::ReadAllText($seeded)) | Should -Be '{ "role": "B" }'
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 3 -Exactly -Scope It
     }
 
-    It 'WhatIf makes no writes (no robocopy, no launcher)' {
+    It 'WhatIf makes no writes (no robocopy, no ACL hardening, no launcher)' -Tag Fast {
         $root = Join-Path $TestDrive 't3'
         & $script:NewTool $root
         $stateDir = Join-Path $TestDrive 't3state'
         $cfg = & $script:NewConfig $stateDir
         $landing = Join-Path $TestDrive 't3-landing'
-        $script:roboCount = 0
-        Mock Invoke-OSyncRobocopy { $script:roboCount++ }
+        Mock Invoke-OSyncRobocopy { }
+        Mock Invoke-OSyncBootstrapGrantAcl { }
 
         $s = Invoke-OSyncBootstrapStepToolLanding -Config $cfg -Root $root -LandingRoot $landing -WhatIf
         $s.Status | Should -Be 'done'
-        $script:roboCount | Should -Be 0
+        $s.Data.LandingRoot | Should -Be $landing
+        Should -Invoke Invoke-OSyncRobocopy -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncBootstrapGrantAcl -Times 0 -Scope It
         (Test-Path -LiteralPath (Join-Path $stateDir 'bin\launch-apply.ps1')) | Should -Be $false
         (Test-Path -LiteralPath $landing) | Should -Be $false
     }
 
-    It 'launcher content sanity: self-heals .new/.old and never touches user-writable areas' {
+    It 'launcher content contract: pinned param forwarding, root paths and ordered self-heal before execution' -Tag Fast {
         $content = Get-OSyncLaunchApplyScriptContent
-        $content | Should -BeLike '*C:\PakageSync*'
-        $content | Should -BeLike '*Rename-Item*'
-        $content | Should -BeLike '*launch-apply.ps1*'
+
+        # Must parse cleanly as PowerShell with zero syntax errors.
+        $parseErrors = $null
+        $tokens = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($content, [ref]$tokens, [ref]$parseErrors)
+        $parseErrors.Count | Should -Be 0
+        $ast | Should -Not -BeNullOrEmpty
+
+        # Exact trimmed lines: param block contract + pinned root family paths.
+        $lines = @($content -split "\r?\n" | ForEach-Object { $_.Trim() })
+        $lines | Should -Contain '[Parameter(Mandatory = $true)][string]$ScriptRel,'
+        $lines | Should -Contain '[Parameter(ValueFromRemainingArguments = $true)][string[]]$ScriptArgs = @()'
+        $lines | Should -Contain "`$root = 'C:\PakageSync'"
+        $lines | Should -Contain "`$newDir = 'C:\PakageSync.new'"
+        $lines | Should -Contain "`$oldDir = 'C:\PakageSync.old'"
+        $lines | Should -Contain 'exit $LASTEXITCODE'
+
+        # Ordered self-heal: recover .new then .old into $root, clean remnants,
+        # then resolve <root>\src\<ScriptRel> and forward @ScriptArgs to powershell.exe.
+        $idxNew = $content.IndexOf("Rename-Item -LiteralPath `$newDir -NewName 'PakageSync' -Force")
+        $idxOld = $content.IndexOf("Rename-Item -LiteralPath `$oldDir -NewName 'PakageSync' -Force")
+        $idxClean = $content.IndexOf('Remove-Item -LiteralPath $r -Recurse -Force')
+        $idxResolve = $content.IndexOf('$script = Join-Path (Join-Path $root ''src'') $ScriptRel')
+        $idxExec = $content.IndexOf('& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @ScriptArgs')
+        $idxNew | Should -BeGreaterThan 0
+        $idxOld | Should -BeGreaterThan $idxNew
+        $idxClean | Should -BeGreaterThan $idxOld
+        $idxResolve | Should -BeGreaterThan $idxClean
+        $idxExec | Should -BeGreaterThan $idxResolve
     }
 }
 
@@ -1219,9 +1340,20 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
             Mock Invoke-OSyncBootstrapStepStateDirLayout { New-OSyncBootstrapStepResult -Step '5-statedir-acl' -Status 'done' -Message 'mocked' }
             Mock Invoke-OSyncBootstrapStepToolLanding { New-OSyncBootstrapStepResult -Step '6-tool-landing' -Status 'done' -Message 'mocked' }
         }
+
+        # In-process stand-in for robocopy so New-OSyncBootstrapWorkCopy stays
+        # unit-test isolated (no external robocopy.exe child process).
+        $script:MockWorkCopyCopy = {
+            Mock Invoke-OSyncRobocopy {
+                param($Source, $Destination)
+                New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+                Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
+                return 1
+            }
+        }
     }
 
-    It 'step 7 sets bootstrapped=true and records the runtime hashes' {
+    It 'step 7 sets bootstrapped=true and records the runtime hashes' -Tag Fast {
         $bw = Join-Path $TestDrive 'bw7'
         New-Item -ItemType Directory -Path (Join-Path $bw 'runtime') -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $bw 'runtime\runtime-winget.txt'), "Python.Python.3.12@3.12.10`r`n", (New-Object System.Text.UTF8Encoding($true)))
@@ -1241,7 +1373,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $state.runtimeFilesHash | Should -Not -BeNullOrEmpty
     }
 
-    It 'step 7 WhatIf sets nothing' {
+    It 'step 7 WhatIf sets nothing' -Tag Fast {
         $bw = Join-Path $TestDrive 'bw7w'
         New-Item -ItemType Directory -Path (Join-Path $bw 'runtime') -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $bw 'runtime\runtime-winget.txt'), "x`r`n")
@@ -1252,7 +1384,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'state\system-state.json')) | Should -Be $false
     }
 
-    It 'orchestration: happy path reaches bootstrapped=true' {
+    It 'orchestration: happy path reaches bootstrapped=true' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-happy'
         & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'oh-state'
@@ -1260,6 +1392,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $cfg.repoRoot = $repo
         $cfg.categories.npm = $false          # the fixture repo has no npm category
         & $script:MockAllSteps
+        & $script:MockWorkCopyCopy
 
         $result = Invoke-OSyncBootstrap -Config $cfg -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
 
@@ -1271,7 +1404,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $result.Steps.Count | Should -Be 8     # 0,1,2,3 (winget) + 4.5-bun (unconditional, gate->skipped) + 5,6,7
     }
 
-    It 'orchestration: WhatIf makes no state writes' {
+    It 'orchestration: WhatIf makes no state writes' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-wi'
         & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'oiw-state'
@@ -1286,7 +1419,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'state\system-state.json')) | Should -Be $false
     }
 
-    It 'orchestration: a failing step keeps bootstrapped=false' {
+    It 'orchestration: a failing step keeps bootstrapped=false' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-fail'
         & $script:NewRepo $repo
         $stateDir = Join-Path $TestDrive 'of-state'
@@ -1294,6 +1427,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $cfg.repoRoot = $repo
         $cfg.categories.npm = $false
         & $script:MockAllSteps
+        & $script:MockWorkCopyCopy
         Mock Invoke-OSyncBootstrapStepRuntimeWinget { throw 'winget install FAILED (mocked)' }
 
         $result = Invoke-OSyncBootstrap -Config $cfg -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
@@ -1305,7 +1439,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $state.bootstrapped | Should -Be $false
     }
 
-    It 'orchestration: a forced failure after step 5 still leaves Steps populated (real last step reported)' {
+    It 'orchestration: a forced failure after step 5 still leaves Steps populated (real last step reported)' -Tag Fast {
         # B-side incident 2026-09: the entry script's 'FAILED (step ...)'
         # printed '' because $result.Steps was only assigned on the success
         # path. After a failure the catch must expose the steps that already
@@ -1317,6 +1451,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $cfg.repoRoot = $repo
         $cfg.categories.npm = $false
         & $script:MockAllSteps
+        & $script:MockWorkCopyCopy
         Mock Invoke-OSyncBootstrapStepRuntimeWinget { throw 'runtime winget FAILED (mocked)' }
 
         $result = Invoke-OSyncBootstrap -Config $cfg -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
@@ -1327,7 +1462,7 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $result.Steps[-1].Step | Should -Be '2-localmanifest'
     }
 
-    It 'orchestration: corrupt repository aborts before any step, bootstrapped=false' {
+    It 'orchestration: corrupt repository runs only early stateDir layout then aborts before install steps' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-corrupt'
         & $script:NewRepo $repo
         # Tamper the signed-by-index manifest -> winget category Missing.
@@ -1336,18 +1471,30 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $cfg = & $script:NewConfig $stateDir
         $cfg.repoRoot = $repo
         $cfg.categories.npm = $false
-        $stepCalled = $false
-        Mock Invoke-OSyncBootstrapStepVcRuntime { $stepCalled = $true }
+
+        # By design step 5 layout runs FIRST (before the integrity gate) so the
+        # work copy under <stateDir>\work is ACL-hardened. Mock it for isolation.
+        Mock Invoke-OSyncBootstrapStepStateDirLayout { New-OSyncBootstrapStepResult -Step '5-statedir-acl' -Status 'done' -Message 'mocked' }
+        Mock Invoke-OSyncBootstrapStepVcRuntime { throw 'install steps must not run on corrupt repo' }
+        Mock Invoke-OSyncBootstrapStepAppInstaller { throw 'install steps must not run on corrupt repo' }
+        Mock Invoke-OSyncBootstrapStepToolLanding { throw 'install steps must not run on corrupt repo' }
+        Mock Set-OSyncBootstrapComplete { throw 'must not set bootstrapped on corrupt repo' }
 
         $result = Invoke-OSyncBootstrap -Config $cfg -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
 
         $result.Success | Should -Be $false
         $result.Bootstrapped | Should -Be $false
         $result.Error | Should -BeLike '*winget*'
-        $stepCalled | Should -Be $false
+        $result.Steps.Count | Should -Be 1
+        $result.Steps[0].Step | Should -Be '5-statedir-acl'
+        Should -Invoke Invoke-OSyncBootstrapStepVcRuntime -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncBootstrapStepAppInstaller -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncBootstrapStepToolLanding -Times 0 -Scope It
+        Should -Invoke Set-OSyncBootstrapComplete -Times 0 -Scope It
+        (Test-Path -LiteralPath (Join-Path $stateDir 'state\system-state.json')) | Should -Be $false
     }
 
-    It 'orchestration: payload corruption fails local work-copy verification before any step' {
+    It 'orchestration: payload corruption fails local work-copy verification before any install step' -Tag Fast {
         $repo = Join-Path $TestDrive 'repo-payload-corrupt'
         & $script:NewRepo $repo
         [System.IO.File]::WriteAllText((Join-Path $repo 'winget\packages.txt'), "tampered`r`n")
@@ -1355,19 +1502,63 @@ Describe 'Bootstrap: step 7 + orchestration invariants' {
         $cfg = & $script:NewConfig $stateDir
         $cfg.repoRoot = $repo
         $cfg.categories.npm = $false
-        & $script:MockAllSteps
-        $stepCalled = $false
-        Mock Invoke-OSyncBootstrapStepVcRuntime { $stepCalled = $true }
+
+        # Only step 5 runs before integrity + work-copy verification; install
+        # steps are deliberately NOT given MockAllSteps mocks they never reach.
+        Mock Invoke-OSyncBootstrapStepStateDirLayout { New-OSyncBootstrapStepResult -Step '5-statedir-acl' -Status 'done' -Message 'mocked' }
+        & $script:MockWorkCopyCopy
+        Mock Invoke-OSyncBootstrapStepVcRuntime { throw 'install steps must not run on bad work copy' }
+        Mock Invoke-OSyncBootstrapStepAppInstaller { throw 'install steps must not run on bad work copy' }
+        Mock Invoke-OSyncBootstrapStepToolLanding { throw 'install steps must not run on bad work copy' }
+        Mock Set-OSyncBootstrapComplete { throw 'must not set bootstrapped on bad work copy' }
 
         $result = Invoke-OSyncBootstrap -Config $cfg -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
 
         $result.Success | Should -Be $false
         $result.Bootstrapped | Should -Be $false
         $result.Error | Should -BeLike '*work copy re-verification FAILED*'
-        $stepCalled | Should -Be $false
+        $result.Steps.Count | Should -Be 1
+        $result.Steps[0].Step | Should -Be '5-statedir-acl'
+        Should -Invoke Invoke-OSyncBootstrapStepVcRuntime -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncBootstrapStepAppInstaller -Times 0 -Scope It
+        Should -Invoke Invoke-OSyncBootstrapStepToolLanding -Times 0 -Scope It
+        Should -Invoke Set-OSyncBootstrapComplete -Times 0 -Scope It
     }
 
-    It 'orchestration: role must be B' {
+    It 'orchestration: -ToolLandingRoot is forwarded to Step 6 -LandingRoot while omitted keeps C:\PakageSync' -Tag Fast {
+        $repo = Join-Path $TestDrive 'repo-toolroot'
+        & $script:NewRepo $repo
+        $stateDir = Join-Path $TestDrive 'otool-state'
+        $cfg = & $script:NewConfig $stateDir
+        $cfg.repoRoot = $repo
+        $cfg.categories.npm = $false
+        & $script:MockAllSteps
+        & $script:MockWorkCopyCopy
+
+        $customLanding = Join-Path $TestDrive 'custom-tool-landing'
+        $script:landingArgs = @()
+        Mock Invoke-OSyncBootstrapStepToolLanding {
+            param($Config, $Root, [string]$LandingRoot = 'C:\PakageSync', $WhatIf)
+            $script:landingArgs += $LandingRoot
+            return (New-OSyncBootstrapStepResult -Step '6-tool-landing' -Status 'done' -Message 'mocked' -Data @{ Landing = $LandingRoot })
+        }
+
+        $r1 = Invoke-OSyncBootstrap -Config $cfg -ToolLandingRoot $customLanding -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
+        $r1.Success | Should -Be $true -Because $r1.Error
+        Should -Invoke Invoke-OSyncBootstrapStepToolLanding -Times 1 -Exactly -Scope It -ParameterFilter { $LandingRoot -eq $customLanding }
+
+        # Omitted / blank keeps the default landing root untouched.
+        $r2 = Invoke-OSyncBootstrap -Config $cfg -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
+        $r2.Success | Should -Be $true -Because $r2.Error
+        $r3 = Invoke-OSyncBootstrap -Config $cfg -ToolLandingRoot '' -VerdaccioTaskName 'PakageSync-Verdaccio-QA'
+        $r3.Success | Should -Be $true -Because $r3.Error
+        $script:landingArgs.Count | Should -Be 3
+        $script:landingArgs[0] | Should -Be $customLanding
+        $script:landingArgs[1] | Should -Be 'C:\PakageSync'
+        $script:landingArgs[2] | Should -Be 'C:\PakageSync'
+    }
+
+    It 'orchestration: role must be B' -Tag Fast {
         $cfg = & $script:NewConfig (Join-Path $TestDrive 'role-state')
         $cfg.role = 'A'
         $result = Invoke-OSyncBootstrap -Config $cfg
@@ -1382,7 +1573,7 @@ Describe 'Bootstrap: apply.lock helpers' {
         . (Join-Path $PSScriptRoot '..\src\lib\Bootstrap.ps1')
     }
 
-    It 'acquires a fresh lock and releases it only when owned' {
+    It 'acquires a fresh lock and releases it only when owned' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lock1'
         Test-OSyncAcquireBootstrapLock -StateDir $stateDir -TimeoutSeconds 5 | Should -Be $true
         (Test-Path -LiteralPath (Join-Path $stateDir 'run\apply.lock') -PathType Leaf) | Should -Be $true
@@ -1390,7 +1581,7 @@ Describe 'Bootstrap: apply.lock helpers' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'run\apply.lock')) | Should -Be $false
     }
 
-    It 'does not release a lock it does not own' {
+    It 'does not release a lock it does not own' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lock2'
         New-Item -ItemType Directory -Path (Join-Path $stateDir 'run') -Force | Out-Null
         $other = 'PID=999999 TIMESTAMP=' + [DateTime]::UtcNow.ToString('o')
@@ -1399,7 +1590,7 @@ Describe 'Bootstrap: apply.lock helpers' {
         (Test-Path -LiteralPath (Join-Path $stateDir 'run\apply.lock') -PathType Leaf) | Should -Be $true
     }
 
-    It 'breaks a stale (>2h) lock and acquires' {
+    It 'breaks a stale (>2h) lock and acquires' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lock3'
         New-Item -ItemType Directory -Path (Join-Path $stateDir 'run') -Force | Out-Null
         $old = 'PID=999999 TIMESTAMP=' + [DateTime]::UtcNow.AddHours(-3).ToString('o')
@@ -1407,7 +1598,7 @@ Describe 'Bootstrap: apply.lock helpers' {
         Test-OSyncAcquireBootstrapLock -StateDir $stateDir -TimeoutSeconds 5 | Should -Be $true
     }
 
-    It 'breaks a future-timestamp (>5min ahead) lock and acquires' {
+    It 'breaks a future-timestamp (>5min ahead) lock and acquires' -Tag Fast {
         $stateDir = Join-Path $TestDrive 'lock4'
         New-Item -ItemType Directory -Path (Join-Path $stateDir 'run') -Force | Out-Null
         $future = 'PID=999999 TIMESTAMP=' + [DateTime]::UtcNow.AddMinutes(10).ToString('o')
@@ -1415,7 +1606,7 @@ Describe 'Bootstrap: apply.lock helpers' {
         Test-OSyncAcquireBootstrapLock -StateDir $stateDir -TimeoutSeconds 5 | Should -Be $true
     }
 
-    It 'waits and gives up while a fresh lock is held' {
+    It 'waits and gives up while a fresh lock is held' -Tag Slow {
         $stateDir = Join-Path $TestDrive 'lock5'
         New-Item -ItemType Directory -Path (Join-Path $stateDir 'run') -Force | Out-Null
         $fresh = 'PID=999999 TIMESTAMP=' + [DateTime]::UtcNow.ToString('o')
@@ -1435,15 +1626,7 @@ Describe 'Bootstrap: apply.lock helpers' {
 # lib-level orchestrator (Invoke-OSyncApply) and never invokes its entry
 # script either. The lib layer the gate protects (steps, ACL hardening,
 # failure reporting) is fully covered above.
-
-# The real step-5 ACL hardening leaves Users-RX dirs inside TestDrive; the test
-# process (a non-elevated / filtered token) could not remove them, so re-grant
-# full control to Users before Pester's Remove-TestDrive runs.
-AfterAll {
-    if (Test-Path -LiteralPath $TestDrive) {
-        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $null = @(& icacls.exe $TestDrive /grant '*S-1-5-32-545:(OI)(CI)F' /T /C 2>&1)
-        $ErrorActionPreference = $old
-    }
-}
+# Unit tests mock ACL hardening (except the two Medium read-back tests which
+# restore each TestDrive subdir ACL in finally), so no TestDrive-wide icacls
+# cleanup is needed here.
 

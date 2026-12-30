@@ -126,6 +126,8 @@ echo fake > "%LAST%\node_modules\.bin\verdaccio.cmd"
 exit /b %FAKE_NPM_EXIT%
 '@
         [System.IO.File]::WriteAllText((Join-Path $script:fakeBin 'npm.cmd'), $fakeNpm, [System.Text.Encoding]::ASCII)
+        $script:originalFakeNpmExitExists = Test-Path -LiteralPath 'Env:FAKE_NPM_EXIT'
+        $script:originalFakeNpmExit = $env:FAKE_NPM_EXIT
         $env:FAKE_NPM_EXIT = '0'
         $script:originalPath = $env:PATH
         $env:PATH = $script:fakeBin + ';' + $env:PATH
@@ -193,6 +195,12 @@ exit /b %FAKE_NPM_EXIT%
 
     AfterAll {
         $env:PATH = $script:originalPath
+        if ($script:originalFakeNpmExitExists) {
+            $env:FAKE_NPM_EXIT = $script:originalFakeNpmExit
+        }
+        else {
+            Remove-Item Env:FAKE_NPM_EXIT -ErrorAction SilentlyContinue
+        }
     }
 
     BeforeEach {
@@ -259,37 +267,37 @@ exit /b %FAKE_NPM_EXIT%
     }
 
     Context 'Assert-OSyncRuntimeWinget - runtime whitelist validation' {
-        It 'accepts a valid file (pip+npm enabled) and returns the python/node lines' {
+        It 'accepts a valid file (pip+npm enabled) and returns the python/node lines' -Tag 'Fast' {
             $result = Assert-OSyncRuntimeWinget -Path $script:ValidRuntimeWinget -Config (New-OTestConfig)
             $result.PythonLine | Should -Be 'Python.Python.3.12@3.12.10'
             $result.NodeLine | Should -Be 'OpenJS.NodeJS.LTS@24.19.0'
         }
 
-        It 'throws when the file is missing' {
+        It 'throws when the file is missing' -Tag 'Fast' {
             $err = Invoke-OTestThrowing { Assert-OSyncRuntimeWinget -Path (Join-Path $TestDrive 'nope.txt') -Config (New-OTestConfig) }
             $err.Exception.Message | Should -Match 'not found'
         }
 
-        It 'throws with an explicit error when the Python line is missing (pip enabled)' {
+        It 'throws with an explicit error when the Python line is missing (pip enabled)' -Tag 'Fast' {
             $err = Invoke-OTestThrowing { Assert-OSyncRuntimeWinget -Path $script:NoPythonRuntimeWinget -Config (New-OTestConfig) }
             $err.Exception.Message | Should -Match 'Python\.Python\.3'
             $err.Exception.Message | Should -Match 'categories\.pip'
         }
 
-        It 'throws with an explicit error when the Node line is missing (npm enabled)' {
+        It 'throws with an explicit error when the Node line is missing (npm enabled)' -Tag 'Fast' {
             $err = Invoke-OTestThrowing { Assert-OSyncRuntimeWinget -Path $script:NoNodeRuntimeWinget -Config (New-OTestConfig) }
             $err.Exception.Message | Should -Match 'OpenJS\.NodeJS'
             $err.Exception.Message | Should -Match 'categories\.npm'
         }
 
-        It 'exempts the not-needed entries when only winget/dotfiles are enabled' {
+        It 'exempts the not-needed entries when only winget/dotfiles are enabled' -Tag 'Fast' {
             $config = New-OTestConfig -PipEnabled $false -NpmEnabled $false
             $result = Assert-OSyncRuntimeWinget -Path $script:NoRuntimeLines -Config $config
             $result.PythonLine | Should -BeNullOrEmpty
             $result.NodeLine | Should -BeNullOrEmpty
         }
 
-        It 'requires only the Python line when npm is disabled' {
+        It 'requires only the Python line when npm is disabled' -Tag 'Fast' {
             $config = New-OTestConfig -PipEnabled $true -NpmEnabled $false
             $result = Assert-OSyncRuntimeWinget -Path $script:NoNodeRuntimeWinget -Config $config
             $result.PythonLine | Should -Be 'Python.Python.3.12@3.12.10'
@@ -298,39 +306,39 @@ exit /b %FAKE_NPM_EXIT%
     }
 
     Context 'Test-OSyncPipCrossAssertion - pip args vs runtime Python' {
-        It 'matches when --python-version and --abi agree with the runtime Python' {
+        It 'matches when --python-version and --abi agree with the runtime Python' -Tag 'Fast' {
             $r = Test-OSyncPipCrossAssertion -DownloadArgs @('--python-version', '3.12', '--abi', 'cp312') -RuntimePythonVersion '3.12.10'
             $r.Match | Should -BeTrue
             $r.RuntimePython | Should -Be '3.12'
         }
 
-        It 'fails when --python-version disagrees' {
+        It 'fails when --python-version disagrees' -Tag 'Fast' {
             $r = Test-OSyncPipCrossAssertion -DownloadArgs @('--python-version', '3.11', '--abi', 'cp312') -RuntimePythonVersion '3.12.10'
             $r.Match | Should -BeFalse
             $r.Reason | Should -Match '3\.11'
         }
 
-        It 'fails when --abi disagrees' {
+        It 'fails when --abi disagrees' -Tag 'Fast' {
             $r = Test-OSyncPipCrossAssertion -DownloadArgs @('--python-version', '3.12', '--abi', 'cp311') -RuntimePythonVersion '3.12.10'
             $r.Match | Should -BeFalse
             $r.Reason | Should -Match 'cp311'
         }
 
-        It 'falls back to the pinned defaults (3.12/cp312) when the args are missing' {
+        It 'falls back to the pinned defaults (3.12/cp312) when the args are missing' -Tag 'Fast' {
             $r = Test-OSyncPipCrossAssertion -DownloadArgs @('--only-binary=:all:') -RuntimePythonVersion '3.12.10'
             $r.Match | Should -BeTrue
             $r.PythonVersion | Should -Be '3.12'
             $r.Abi | Should -Be 'cp312'
         }
 
-        It 'fails when there is no Python line to compare against' {
+        It 'fails when there is no Python line to compare against' -Tag 'Fast' {
             $r = Test-OSyncPipCrossAssertion -DownloadArgs @('--python-version', '3.12', '--abi', 'cp312') -RuntimePythonVersion $null
             $r.Match | Should -BeFalse
         }
     }
 
     Context 'Export-OSyncRuntime - happy path (all mocked)' {
-        It 'exports the full payload and returns a SINGLE report object (no leaked log paths)' {
+        It 'exports the full payload and returns a SINGLE report object (no leaked log paths)' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-happy'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -342,7 +350,7 @@ exit /b %FAKE_NPM_EXIT%
             $report.status | Should -Be 'ok'
         }
 
-        It 'lands Python/Node dirs under <staging>\winget with rewritten leak-free YAML' {
+        It 'lands Python/Node dirs under <staging>\winget with rewritten leak-free YAML' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-winget'
             $null = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -364,7 +372,7 @@ exit /b %FAKE_NPM_EXIT%
             Test-Path -LiteralPath (Join-Path $staging 'winget\packages.txt') | Should -BeFalse
         }
 
-        It 'stages the VC_redist piece with a passing hash (App Installer chain no longer exported)' {
+        It 'stages the VC_redist piece with a passing hash (App Installer chain no longer exported)' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-appinstaller'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -380,7 +388,7 @@ exit /b %FAKE_NPM_EXIT%
             $report.appInstaller.pieces[0].Sha256 | Should -Be $script:FakeVcredistHash
         }
 
-        It 'copies runtime-winget.txt into the runtime payload' {
+        It 'copies runtime-winget.txt into the runtime payload' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-txt'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -390,7 +398,7 @@ exit /b %FAKE_NPM_EXIT%
             $report.runtimeWingetTxt | Should -Be $target
         }
 
-        It 'snapshots the tool: src tree + packagesync.b.json + README.md' {
+        It 'snapshots the tool: src tree + packagesync.b.json + README.md' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-tool'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -400,7 +408,7 @@ exit /b %FAKE_NPM_EXIT%
             $report.tool.src | Should -Be (Join-Path $staging 'runtime\tool\src')
         }
 
-        It 'stages the portable Verdaccio with node_modules\verdaccio\bin\verdaccio' {
+        It 'stages the portable Verdaccio with node_modules\verdaccio\bin\verdaccio' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-verdaccio'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -414,7 +422,7 @@ exit /b %FAKE_NPM_EXIT%
             Test-Path -LiteralPath (Join-Path $staging 'runtime\.verdaccio-build') | Should -BeFalse
         }
 
-        It 'reports the pip cross-assertion result in the report' {
+        It 'reports the pip cross-assertion result in the report' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-cross'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -425,7 +433,7 @@ exit /b %FAKE_NPM_EXIT%
     }
 
     Context 'Export-OSyncRuntime - hash gate paths' {
-        It 'PIN-ME prints the actual hash and exits non-zero BEFORE any winget download' {
+        It 'PIN-ME prints the actual hash and exits non-zero BEFORE any winget download' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-pinme'
             # Behavior proof: if the export tried to download winget packages
             # before the PIN-ME gate, this mock throws and the test fails.
@@ -439,7 +447,7 @@ exit /b %FAKE_NPM_EXIT%
             $err.Exception.Message | Should -Match ('vcredist={0}' -f $script:FakeVcredistHash)
         }
 
-        It 'aborts naming the file when the piece hash is corrupted' {
+        It 'aborts naming the file when the piece hash is corrupted' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-mismatch'
             $wrong = ('a' * 64)
             $err = Invoke-OTestThrowing {
@@ -453,7 +461,7 @@ exit /b %FAKE_NPM_EXIT%
     }
 
     Context 'Export-OSyncRuntime - cross-assertion failure' {
-        It 'fails the export BEFORE any download when pip args disagree with the runtime Python' {
+        It 'fails the export BEFORE any download when pip args disagree with the runtime Python' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-crossfail'
             Mock Invoke-OSyncDownload { throw 'Invoke-OSyncDownload must not be called before the cross-assertion' }
             Mock Invoke-OSyncWingetDownload { throw 'Invoke-OSyncWingetDownload must not be called before the cross-assertion' }
@@ -468,7 +476,7 @@ exit /b %FAKE_NPM_EXIT%
     }
 
     Context 'Export-OSyncRuntime - per-package winget failure handling' {
-        It 'records a failing runtime entry and still exports the others' {
+        It 'records a failing runtime entry and still exports the others' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-wingetfail'
             $report = Export-OSyncRuntime -Config (New-OTestConfig -RuntimeWhitelistPath $script:WithFailingEntry) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -490,7 +498,7 @@ exit /b %FAKE_NPM_EXIT%
         # unit-tested directly (the full flow cannot reach the npm install
         # with a fake UNC staging - the earlier appInstaller/winget steps
         # write into staging).
-        It 'derives the build dir as a fresh non-UNC path under the OS temp dir' {
+        It 'derives the build dir as a fresh non-UNC path under the OS temp dir' -Tag 'Fast' {
             $dir = Get-ORuntimeVerdaccioBuildDir
             try {
                 $dir | Should -Not -BeNullOrEmpty
@@ -506,7 +514,7 @@ exit /b %FAKE_NPM_EXIT%
             }
         }
 
-        It 'returns a distinct build dir on every call' {
+        It 'returns a distinct build dir on every call' -Tag 'Fast' {
             $a = Get-ORuntimeVerdaccioBuildDir
             $b = Get-ORuntimeVerdaccioBuildDir
             try {
@@ -518,7 +526,7 @@ exit /b %FAKE_NPM_EXIT%
             }
         }
 
-        It 'runs the portable Verdaccio npm install with a LOCAL --prefix (never under staging)' {
+        It 'runs the portable Verdaccio npm install with a LOCAL --prefix (never under staging)' -Tag 'Medium' {
             $argsLogDir = Join-Path $TestDrive 'verdaccio-build'
             New-Item -ItemType Directory -Path $argsLogDir -Force | Out-Null
             $argsLog = Join-Path $argsLogDir 'npm-args.log'
@@ -553,7 +561,7 @@ exit /b %FAKE_NPM_EXIT%
     }
 
     Context 'Export-OSyncRuntime - bun payload (pins.bun)' {
-        It 'PIN-ME prints the actual hash and throws naming pins.bun.sha256 BEFORE any winget download' {
+        It 'PIN-ME prints the actual hash and throws naming pins.bun.sha256 BEFORE any winget download' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-bun-pinme'
             # Behavior proof: if the export tried to download winget packages
             # before the bun PIN-ME gate, this mock throws and the test fails.
@@ -570,7 +578,7 @@ exit /b %FAKE_NPM_EXIT%
             Test-Path -LiteralPath (Join-Path $staging 'runtime\bun\bun.exe') | Should -BeFalse
         }
 
-        It 'aborts on a sha256 mismatch - bun.exe NOT extracted' {
+        It 'aborts on a sha256 mismatch - bun.exe NOT extracted' -Tag 'Fast' {
             $staging = Join-Path $TestDrive 'staging-bun-mismatch'
             $wrong = ('a' * 64)
             $err = Invoke-OTestThrowing {
@@ -583,7 +591,7 @@ exit /b %FAKE_NPM_EXIT%
             Test-Path -LiteralPath (Join-Path $staging 'runtime\bun\bun.exe') | Should -BeFalse
         }
 
-        It 'extracts bun.exe and writes version.txt (UTF8 no BOM) on a hash match' {
+        It 'extracts bun.exe and writes version.txt (UTF8 no BOM) on a hash match' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-bun-match'
             $report = Export-OSyncRuntime -Config (New-OTestConfig -BunSha256 $script:FakeBunZipHash) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -609,7 +617,7 @@ exit /b %FAKE_NPM_EXIT%
             $report.bun.versionTxt | Should -Be $versionTxt
         }
 
-        It 'reuses an existing bun.zip - the second run performs NO download (mock call count)' {
+        It 'reuses an existing bun.zip - the second run performs NO download (mock call count)' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-bun-reuse'
             $config = New-OTestConfig -BunSha256 $script:FakeBunZipHash
             $null = Export-OSyncRuntime -Config $config -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
@@ -624,7 +632,7 @@ exit /b %FAKE_NPM_EXIT%
             $report.status | Should -Be 'ok'
         }
 
-        It 'skips the bun payload when pins.bun is absent - no bun dir, no error, report.bun is $null' {
+        It 'skips the bun payload when pins.bun is absent - no bun dir, no error, report.bun is $null' -Tag 'Medium' {
             $staging = Join-Path $TestDrive 'staging-bun-disabled'
             $report = Export-OSyncRuntime -Config (New-OTestConfig) -StagingDir $staging -WingetExePath 'C:\fake\winget.exe' -ToolSourceDir $script:ToolSourceDir
 
@@ -642,7 +650,7 @@ Describe 'RuntimeExport deterministic npm lock identity' {
         . (Join-Path $PSScriptRoot '..\src\lib\RuntimeExport.ps1')
     }
 
-    It 'removes the random temp directory from both lockfile names only' {
+    It 'removes the random temp directory from both lockfile names only' -Tag 'Fast' {
         $dir = Join-Path $TestDrive 'verdaccio'
         New-Item -ItemType Directory -Path (Join-Path $dir 'node_modules') -Force | Out-Null
         $json = "{`n  `"name`": `"osync-runtime-verdaccio-abc123`",`n  `"lockfileVersion`": 3`n}"

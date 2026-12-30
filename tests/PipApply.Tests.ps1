@@ -5,10 +5,13 @@
     apply (--no-index wheel-repo install).
 
 .DESCRIPTION
-    All python invocations are MOCKED (Mock Invoke-OSyncPipInstall /
-    Mock Invoke-OSyncPipList / Mock Resolve-OSyncApplyPython) - no real
-    python and no network needed. Everything runs under $TestDrive; the real
-    config/state are never touched.
+    Invoke-OSyncPipApply orchestration mocks Resolve-OSyncApplyPython /
+    Invoke-OSyncPipInstall / Invoke-OSyncPipList at the process boundary and
+    uses REAL state/logging under $TestDrive (Fast). Invoke-OSyncPipInstall /
+    Invoke-OSyncPipList wrapper tests run TestDrive .cmd stubs via cmd.exe
+    (local process seam, Medium) to verify exit codes and stderr capture;
+    they never invoke real Python or the network. Machine PATH resolution
+    mocks Get-OSyncMachinePath and never reads the real registry.
 
     Run:
       powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests\PipApply.Tests.ps1 -PassThru"
@@ -62,20 +65,20 @@ Describe 'PipApply' {
     }
 
     Context 'Get-OSyncPipApplyArgs - command assembly' {
-        It 'assembles the pinned offline command without --upgrade by default' {
+        It 'assembles the pinned offline command without --upgrade by default' -Tag 'Fast' {
             $args = Get-OSyncPipApplyArgs -WorkDir $script:WorkDir -UpgradeOnApply $false
             ($args -join ' ') | Should -Be ($script:ExpectedBase -join ' ')
             $args | Should -Contain '--no-index'
             $args | Should -Not -Contain '--upgrade'
         }
 
-        It 'appends --upgrade when UpgradeOnApply is true' {
+        It 'appends --upgrade when UpgradeOnApply is true' -Tag 'Fast' {
             $args = Get-OSyncPipApplyArgs -WorkDir $script:WorkDir -UpgradeOnApply $true
             $args | Should -Contain '--upgrade'
             ($args -join ' ') | Should -Be (($script:ExpectedBase + '--upgrade') -join ' ')
         }
 
-        It 'points --find-links and -r at the WorkDir pip directory' {
+        It 'points --find-links and -r at the WorkDir pip directory' -Tag 'Fast' {
             $args = Get-OSyncPipApplyArgs -WorkDir $script:WorkDir -UpgradeOnApply $false
             $i = [array]::IndexOf($args, '--find-links')
             $i | Should -BeGreaterThan 0
@@ -85,7 +88,7 @@ Describe 'PipApply' {
             $args[$j + 1] | Should -Be (Join-Path $script:WorkDir 'pip\requirements.txt')
         }
 
-        It 'never contains --index-url or any network source parameter' {
+        It 'never contains --index-url or any network source parameter' -Tag 'Fast' {
             $args = Get-OSyncPipApplyArgs -WorkDir $script:WorkDir -UpgradeOnApply $true
             $joined = $args -join ' '
             $joined | Should -Not -Match '--index-url'
@@ -94,18 +97,8 @@ Describe 'PipApply' {
         }
     }
 
-    Context 'Get-OSyncMachinePath' {
-        It 'returns the machine PATH from the HKLM environment' {
-            # Smoke test against the real registry: every Windows box has a
-            # machine PATH containing System32.
-            $p = Get-OSyncMachinePath
-            $p | Should -Not -BeNullOrEmpty
-            $p | Should -Match 'System32'
-        }
-    }
-
     Context 'Resolve-OSyncApplyPython - HKLM machine PATH re-derivation' {
-        It 'resolves python.exe from the HKLM machine PATH' {
+        It 'resolves python.exe from the HKLM machine PATH' -Tag 'Fast' {
             Mock Get-OSyncMachinePath { 'C:\tools;C:\Program Files\Python312' }
             Mock Test-OSyncPythonInterpreter {
                 param([string]$PythonPath)
@@ -114,7 +107,7 @@ Describe 'PipApply' {
             Resolve-OSyncApplyPython | Should -Be 'C:\Program Files\Python312\python.exe'
         }
 
-        It 'skips machine PATH directories without a working python.exe' {
+        It 'skips machine PATH directories without a working python.exe' -Tag 'Fast' {
             Mock Get-OSyncMachinePath { 'C:\no-python;C:\Program Files\Python312' }
             Mock Test-OSyncPythonInterpreter {
                 param([string]$PythonPath)
@@ -123,7 +116,7 @@ Describe 'PipApply' {
             Resolve-OSyncApplyPython | Should -Be 'C:\Program Files\Python312\python.exe'
         }
 
-        It 'falls back to the pinned C:\Program Files\Python312\python.exe when the machine PATH has no python' {
+        It 'falls back to the pinned C:\Program Files\Python312\python.exe when the machine PATH has no python' -Tag 'Fast' {
             Mock Get-OSyncMachinePath { 'C:\tools' }
             Mock Test-OSyncPythonInterpreter {
                 param([string]$PythonPath)
@@ -132,21 +125,21 @@ Describe 'PipApply' {
             Resolve-OSyncApplyPython | Should -Be 'C:\Program Files\Python312\python.exe'
         }
 
-        It 'throws an explicit error mentioning the bootstrap when nothing resolves' {
+        It 'throws an explicit error mentioning the bootstrap when nothing resolves' -Tag 'Fast' {
             Mock Get-OSyncMachinePath { 'C:\tools' }
             Mock Test-OSyncPythonInterpreter { $false }
             { Resolve-OSyncApplyPython } | Should -Throw -ExpectedMessage '*bootstrap*'
         }
 
-        It 'throws when the machine PATH cannot be read' {
+        It 'throws when the machine PATH cannot be read' -Tag 'Fast' {
             Mock Get-OSyncMachinePath { $null }
             Mock Test-OSyncPythonInterpreter { $false }
             { Resolve-OSyncApplyPython } | Should -Throw -ExpectedMessage '*bootstrap*'
         }
     }
 
-    Context 'Invoke-OSyncPipInstall / Invoke-OSyncPipList (real native invocation)' {
-        It 'captures native stderr without throwing under ErrorActionPreference=Stop' {
+    Context 'Invoke-OSyncPipInstall / Invoke-OSyncPipList (TestDrive .cmd process seam)' {
+        It 'captures native stderr without throwing under ErrorActionPreference=Stop' -Tag 'Medium' {
             # A .cmd that writes to stderr and exits 0 stands in for pip's
             # progress/warning chatter. With EAP=Stop, PS 5.1 would otherwise
             # turn that stderr into a terminating NativeCommandError.
@@ -164,7 +157,7 @@ Describe 'PipApply' {
             }
         }
 
-        It 'reports a non-zero exit code from the native call' {
+        It 'reports a non-zero exit code from the native call' -Tag 'Medium' {
             $stubPy = Join-Path $TestDrive 'failpy.cmd'
             Set-Content -LiteralPath $stubPy -Value '@exit /b 7' -Encoding ASCII
             $r = Invoke-OSyncPipList -PythonPath $stubPy
@@ -173,7 +166,7 @@ Describe 'PipApply' {
     }
 
     Context 'Invoke-OSyncPipApply (mocked python invocation)' {
-        It 'installs with the assembled args and writes the pip list snapshot to state.pip' {
+        It 'installs with the assembled args and writes the pip list snapshot to state.pip' -Tag 'Fast' {
             Mock Resolve-OSyncApplyPython { 'C:\Program Files\Python312\python.exe' }
             Mock Invoke-OSyncPipInstall {
                 param([string]$PythonPath, [string[]]$Arguments)
@@ -200,7 +193,7 @@ Describe 'PipApply' {
             $state.pip['pip'].version | Should -Be '25.0.1'
         }
 
-        It 'omits --upgrade when config.pip.upgradeOnApply is false' {
+        It 'omits --upgrade when config.pip.upgradeOnApply is false' -Tag 'Fast' {
             Mock Resolve-OSyncApplyPython { 'python.exe' }
             Mock Invoke-OSyncPipInstall {
                 param([string]$PythonPath, [string[]]$Arguments)
@@ -213,7 +206,7 @@ Describe 'PipApply' {
             ($script:CapturedNoUpgradeArgs -join ' ') | Should -Be ($script:ExpectedBase -join ' ')
         }
 
-        It 'does NOT update state and throws when pip install fails' {
+        It 'does NOT update state and throws when pip install fails' -Tag 'Fast' {
             Mock Resolve-OSyncApplyPython { 'python.exe' }
             Mock Invoke-OSyncPipInstall {
                 return [pscustomobject]@{
@@ -235,7 +228,7 @@ Describe 'PipApply' {
             $state.pip.Keys.Count | Should -Be 0
         }
 
-        It 'does NOT update state and throws when the pip list snapshot fails' {
+        It 'does NOT update state and throws when the pip list snapshot fails' -Tag 'Fast' {
             Mock Resolve-OSyncApplyPython { 'python.exe' }
             Mock Invoke-OSyncPipInstall { return [pscustomobject]@{ ExitCode = 0; Output = 'ok' } }
             Mock Invoke-OSyncPipList { return [pscustomobject]@{ ExitCode = 2; Output = 'ERROR: broken' } }
@@ -248,19 +241,19 @@ Describe 'PipApply' {
             $state.pip.Keys.Count | Should -Be 0
         }
 
-        It 'throws mentioning the bootstrap when no python can be resolved' {
+        It 'throws mentioning the bootstrap when no python can be resolved' -Tag 'Fast' {
             Mock Resolve-OSyncApplyPython { throw 'Resolve-OSyncApplyPython: no usable python interpreter found ... bootstrap ... incomplete' }
             { Invoke-OSyncPipApply -WorkDir $script:WorkDir -Config (New-OTestConfig) } |
                 Should -Throw -ExpectedMessage '*bootstrap*'
         }
 
-        It 'throws when requirements.txt is missing from the work copy' {
+        It 'throws when requirements.txt is missing from the work copy' -Tag 'Fast' {
             $badWork = Join-Path $TestDrive 'no-requirements'
             { Invoke-OSyncPipApply -WorkDir $badWork -Config (New-OTestConfig) } |
                 Should -Throw -ExpectedMessage '*requirements.txt*'
         }
 
-        It 'uses the -PythonPath override (QA seam) without consulting the machine PATH' {
+        It 'uses the -PythonPath override (QA seam) without consulting the machine PATH' -Tag 'Fast' {
             Mock Resolve-OSyncApplyPython { throw 'Resolve-OSyncApplyPython must not be called when -PythonPath is given' }
             Mock Test-OSyncPythonInterpreter { $true }
             Mock Invoke-OSyncPipInstall {
@@ -274,13 +267,13 @@ Describe 'PipApply' {
             $script:CapturedOverridePython | Should -Be 'C:\venv\Scripts\python.exe'
         }
 
-        It 'rejects an unusable -PythonPath override' {
+        It 'rejects an unusable -PythonPath override' -Tag 'Fast' {
             Mock Test-OSyncPythonInterpreter { $false }
             { Invoke-OSyncPipApply -WorkDir $script:WorkDir -Config (New-OTestConfig) -PythonPath 'C:\nope\python.exe' } |
                 Should -Throw -ExpectedMessage '*override*'
         }
 
-        It 'returns a SINGLE summary object - no leaked log paths in the pipeline' {
+        It 'returns a SINGLE summary object - no leaked log paths in the pipeline' -Tag 'Fast' {
             # Regression: Write-OSyncLog RETURNS the JSONL path string; a bare
             # call leaks it into the success stream and the caller would get
             # [logpath, logpath, ..., summary] instead of the summary.
@@ -293,6 +286,65 @@ Describe 'PipApply' {
             $result.GetType().Name | Should -Be 'PSCustomObject'
             @($result).Count | Should -Be 1
             ($result | Where-Object { $_ -is [string] }) | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'ConvertFrom-OSyncPipListOutput - pure output parsing (0 mocks)' {
+        It 'locates the JSON array line among interleaved stderr and returns entries' -Tag 'Fast' {
+            $out = "WARNING: upgrade notice`r`n  [{`"name`":`"six`",`"version`":`"1.17.0`"}]`r`n"
+            $items = @(ConvertFrom-OSyncPipListOutput -Output $out)
+            $items.Count | Should -Be 1
+            $items[0].name | Should -Be 'six'
+            $items[0].version | Should -Be '1.17.0'
+        }
+
+        It 'returns an empty array for an empty pip list' -Tag 'Fast' {
+            @(ConvertFrom-OSyncPipListOutput -Output '[]').Count | Should -Be 0
+        }
+
+        It 'throws when no JSON array line is present' -Tag 'Fast' {
+            { ConvertFrom-OSyncPipListOutput -Output 'ERROR: broken' } |
+                Should -Throw -ExpectedMessage '*could not locate the JSON array*'
+        }
+
+        It 'throws a descriptive error when the JSON array is malformed' -Tag 'Fast' {
+            { ConvertFrom-OSyncPipListOutput -Output '[{bad json]' } |
+                Should -Throw -ExpectedMessage '*not valid JSON*'
+        }
+    }
+
+    Context 'Get-OSyncPipApplyStep - pure install/list to state/error mapping (0 mocks)' {
+        It 'install failure -> FailInstall with empty snapshot, state NOT updated error and original output' -Tag 'Fast' {
+            $s = Get-OSyncPipApplyStep -InstallResult ([pscustomobject]@{ ExitCode = 1; Output = 'ERROR: no wheel' })
+            $s.Action | Should -Be 'FailInstall'
+            $s.ExitCode | Should -Be 1
+            $s.Output | Should -Be 'ERROR: no wheel'
+            $s.Snapshot.Count | Should -Be 0
+            $s.ErrorMessage | Should -BeLike '*pip install failed*exit code 1*state NOT updated*'
+        }
+
+        It 'install success without a list result -> RunList (list stage must still run)' -Tag 'Fast' {
+            $s = Get-OSyncPipApplyStep -InstallResult ([pscustomobject]@{ ExitCode = 0; Output = 'ok' })
+            $s.Action | Should -Be 'RunList'
+            $s.Snapshot.Count | Should -Be 0
+        }
+
+        It 'list failure after successful install -> FailList with empty snapshot and state NOT updated error' -Tag 'Fast' {
+            $s = Get-OSyncPipApplyStep -InstallResult ([pscustomobject]@{ ExitCode = 0; Output = 'ok' }) `
+                -ListResult ([pscustomobject]@{ ExitCode = 2; Output = 'ERROR: broken' })
+            $s.Action | Should -Be 'FailList'
+            $s.ExitCode | Should -Be 2
+            $s.Snapshot.Count | Should -Be 0
+            $s.ErrorMessage | Should -BeLike '*pip list*state NOT updated*'
+        }
+
+        It 'both exit 0 -> RecordState with the parsed package snapshot' -Tag 'Fast' {
+            $s = Get-OSyncPipApplyStep -InstallResult ([pscustomobject]@{ ExitCode = 0; Output = 'ok' }) `
+                -ListResult ([pscustomobject]@{ ExitCode = 0; Output = '[{"name":"six","version":"1.17.0"}]' })
+            $s.Action | Should -Be 'RecordState'
+            $s.Snapshot.Count | Should -Be 1
+            $s.Snapshot[0].name | Should -Be 'six'
+            $s.Snapshot[0].version | Should -Be '1.17.0'
         }
     }
 }

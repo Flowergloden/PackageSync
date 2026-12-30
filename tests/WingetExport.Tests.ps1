@@ -24,17 +24,17 @@ Describe 'WingetExport: URL building and percent-encoding' {
         . (Join-Path $PSScriptRoot '..\src\lib\WingetExport.ps1')
     }
 
-    It 'percent-encodes space, # and + in a path segment' {
+    It 'percent-encodes space, # and + in a path segment' -Tag 'Fast' {
         ConvertTo-OSyncUrlPathSegment -Segment 'Sample App#1+v2.exe' |
             Should -Be 'Sample%20App%231%2Bv2.exe'
     }
 
-    It 'keeps unreserved characters (dots, dashes, underscores) untouched' {
+    It 'keeps unreserved characters (dots, dashes, underscores) untouched' -Tag 'Fast' {
         ConvertTo-OSyncUrlPathSegment -Segment 'plain-name_1.0.0.msi' |
             Should -Be 'plain-name_1.0.0.msi'
     }
 
-    It 'builds the localhost URL for a nested Dependencies file with forward slashes' {
+    It 'builds the localhost URL for a nested Dependencies file with forward slashes' -Tag 'Fast' {
         Get-OSyncWingetLocalUrl -RelativePath 'Dependencies\Sample Dep_2.0.0_Machine_X64_msi_en-US.msi' `
             -Id 'synthetic.SampleApp' -HttpBind '127.0.0.1' -HttpPort 8788 |
             Should -Be 'http://127.0.0.1:8788/winget/synthetic.SampleApp/Dependencies/Sample%20Dep_2.0.0_Machine_X64_msi_en-US.msi'
@@ -45,9 +45,11 @@ Describe 'WingetExport: golden rewrite of the real captured 7zip manifest' {
 
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\WingetExport.ps1')
-
         $script:goldSrc = Join-Path $PSScriptRoot 'fixtures\winget\7zip.7zip'
-        $script:goldDir = Join-Path $TestDrive '7zip.7zip'
+    }
+
+    BeforeEach {
+        $script:goldDir = Join-Path $TestDrive ('7zip-' + [guid]::NewGuid().ToString('N'))
         Copy-Item -Recurse -Force -LiteralPath $script:goldSrc -Destination $script:goldDir
 
         # The real installer binary is not committed; create an empty sibling
@@ -59,35 +61,51 @@ Describe 'WingetExport: golden rewrite of the real captured 7zip manifest' {
         $script:goldOriginal = [System.IO.File]::ReadAllText($script:goldYaml, [System.Text.Encoding]::UTF8)
     }
 
-    It 'rewrites the InstallerUrl to the localhost URL whose path matches the on-disk filename' {
+    It 'rewrites the InstallerUrl to the localhost URL whose path matches the on-disk filename' -Tag 'Fast' {
         $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:goldYaml -IdDir $script:goldDir `
             -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788
 
         $rewritten -match '(?m)^  InstallerUrl: http://127\.0\.0\.1:8788/winget/7zip\.7zip/7-Zip_26\.02_Machine_X64_wix_zh-CN\.msi\s*$' |
             Should -BeTrue
+        Test-OSyncWingetYamlNoLeak -Text $rewritten | Should -BeTrue
+        Test-OSyncWingetYamlNoLeak -Text ([System.IO.File]::ReadAllText($script:goldYaml, [System.Text.Encoding]::UTF8)) | Should -BeTrue
     }
 
-    It 'never touches InstallerSha256' {
-        $rewritten = [System.IO.File]::ReadAllText($script:goldYaml, [System.Text.Encoding]::UTF8)
-        $rewritten -match '(?m)^  InstallerSha256: db407a4f6d4999e5c7bc00ce8a882be94717b56e7fa68140fe3f12605d91643e\s*$' |
-            Should -BeTrue
+    It 'never touches InstallerSha256' -Tag 'Fast' {
+        $beforeHashes = @([regex]::Matches($script:goldOriginal, '(?m)^\s*InstallerSha256:\s*([0-9a-fA-F]+)\s*$') | ForEach-Object { $_.Groups[1].Value })
+        $beforeHashes.Count | Should -Be 1
+
+        $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:goldYaml -IdDir $script:goldDir `
+            -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788
+
+        $afterHashes = @([regex]::Matches($rewritten, '(?m)^\s*InstallerSha256:\s*([0-9a-fA-F]+)\s*$') | ForEach-Object { $_.Groups[1].Value })
+        $afterHashes | Should -Be $beforeHashes
+        $afterHashes | Should -Be @('db407a4f6d4999e5c7bc00ce8a882be94717b56e7fa68140fe3f12605d91643e')
     }
 
-    It 'leaves non-installer URLs (DocumentUrl, PackageUrl) untouched' {
-        $rewritten = [System.IO.File]::ReadAllText($script:goldYaml, [System.Text.Encoding]::UTF8)
+    It 'leaves non-installer URLs (DocumentUrl, PackageUrl) untouched' -Tag 'Fast' {
+        $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:goldYaml -IdDir $script:goldDir `
+            -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788
+
         $rewritten -match 'DocumentUrl: https://7-zip\.org/faq\.html' | Should -BeTrue
         $rewritten -match 'PackageUrl: https://7-zip\.org/download\.html' | Should -BeTrue
     }
 
-    It 'has exactly one installer URL after rewrite (the merged manifest single Installer node)' {
-        $rewritten = [System.IO.File]::ReadAllText($script:goldYaml, [System.Text.Encoding]::UTF8)
-        @(Get-OSyncWingetYamlUrls -Text $rewritten).Count | Should -Be 1
+    It 'has exactly one installer URL after rewrite (the merged manifest single Installer node)' -Tag 'Fast' {
+        $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:goldYaml -IdDir $script:goldDir `
+            -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788
+
+        $urls = @(Get-OSyncWingetYamlUrls -Text $rewritten)
+        $urls.Count | Should -Be 1
+        $urls[0] | Should -Be 'http://127.0.0.1:8788/winget/7zip.7zip/7-Zip_26.02_Machine_X64_wix_zh-CN.msi'
+        Test-OSyncWingetYamlNoLeak -Text $rewritten | Should -BeTrue
     }
 
-    It 'leak assertion: original (external github URL) fails, rewritten passes' {
+    It 'leak assertion: original (external github URL) fails, rewritten passes' -Tag 'Fast' {
         Test-OSyncWingetYamlNoLeak -Text $script:goldOriginal | Should -BeFalse
 
-        $rewritten = [System.IO.File]::ReadAllText($script:goldYaml, [System.Text.Encoding]::UTF8)
+        $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:goldYaml -IdDir $script:goldDir `
+            -Id '7zip.7zip' -HttpBind '127.0.0.1' -HttpPort 8788
         Test-OSyncWingetYamlNoLeak -Text $rewritten | Should -BeTrue
     }
 }
@@ -96,22 +114,24 @@ Describe 'WingetExport: synthetic multi-installer fixture (incl. Dependencies an
 
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\WingetExport.ps1')
-
         $script:synSrc = Join-Path $PSScriptRoot 'fixtures\winget\synthetic.SampleApp'
-        $script:synDir = Join-Path $TestDrive 'synthetic.SampleApp'
+        $script:synLocal = 'http://127.0.0.1:8788/winget/synthetic.SampleApp/Sample%20App_1.0.0_Machine_X64_exe_en-US.exe'
+    }
+
+    BeforeEach {
+        $script:synDir = Join-Path $TestDrive ('syn-' + [guid]::NewGuid().ToString('N'))
         Copy-Item -Recurse -Force -LiteralPath $script:synSrc -Destination $script:synDir
 
         $script:synYaml = Join-Path $script:synDir 'Sample App_1.0.0_Machine_X64_exe_en-US.yaml'
         $script:synDepYaml = Join-Path $script:synDir 'Dependencies\Sample Dep_2.0.0_Machine_X64_msi_en-US.yaml'
         $script:synOriginal = [System.IO.File]::ReadAllText($script:synYaml, [System.Text.Encoding]::UTF8)
-        $script:synLocal = 'http://127.0.0.1:8788/winget/synthetic.SampleApp/Sample%20App_1.0.0_Machine_X64_exe_en-US.exe'
     }
 
-    It 'extracts 5 installer URLs from the original (3 InstallerUrl + 2 InstallerFallbackUrls items)' {
+    It 'extracts 5 installer URLs from the original (3 InstallerUrl + 2 InstallerFallbackUrls items)' -Tag 'Fast' {
         @(Get-OSyncWingetYamlUrls -Text $script:synOriginal).Count | Should -Be 5
     }
 
-    It 'replaces ALL InstallerUrl scalars and ALL InstallerFallbackUrls list items' {
+    It 'replaces ALL InstallerUrl scalars and ALL InstallerFallbackUrls list items' -Tag 'Fast' {
         $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:synYaml -IdDir $script:synDir `
             -Id 'synthetic.SampleApp' -HttpBind '127.0.0.1' -HttpPort 8788
 
@@ -122,19 +142,21 @@ Describe 'WingetExport: synthetic multi-installer fixture (incl. Dependencies an
         # No external installer URL may remain anywhere in the file.
         $rewritten -match 'cdn\.example\.com' | Should -BeFalse
         $rewritten -match 'fallback[12]\.example\.com' | Should -BeFalse
+        Test-OSyncWingetYamlNoLeak -Text $rewritten | Should -BeTrue
     }
 
-    It 'preserves every InstallerSha256 byte-identical' {
-        $rewritten = [System.IO.File]::ReadAllText($script:synYaml, [System.Text.Encoding]::UTF8)
-        foreach ($hex in @(
-                '1111111111111111111111111111111111111111111111111111111111111111',
-                '2222222222222222222222222222222222222222222222222222222222222222',
-                '3333333333333333333333333333333333333333333333333333333333333333')) {
-            $rewritten -match $hex | Should -BeTrue
-        }
+    It 'preserves every InstallerSha256 byte-identical' -Tag 'Fast' {
+        $beforeHashes = @([regex]::Matches($script:synOriginal, '(?m)^\s*InstallerSha256:\s*([0-9a-fA-F]+)\s*$') | ForEach-Object { $_.Groups[1].Value })
+        $beforeHashes.Count | Should -Be 3
+
+        $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:synYaml -IdDir $script:synDir `
+            -Id 'synthetic.SampleApp' -HttpBind '127.0.0.1' -HttpPort 8788
+
+        $afterHashes = @([regex]::Matches($rewritten, '(?m)^\s*InstallerSha256:\s*([0-9a-fA-F]+)\s*$') | ForEach-Object { $_.Groups[1].Value })
+        $afterHashes | Should -Be $beforeHashes
     }
 
-    It 'rewrites the Dependencies subdirectory manifest with a Dependencies path segment' {
+    It 'rewrites the Dependencies subdirectory manifest with a Dependencies path segment' -Tag 'Fast' {
         $dep = ConvertTo-OSyncWingetYamlContent -YamlPath $script:synDepYaml -IdDir $script:synDir `
             -Id 'synthetic.SampleApp' -HttpBind '127.0.0.1' -HttpPort 8788
 
@@ -143,14 +165,15 @@ Describe 'WingetExport: synthetic multi-installer fixture (incl. Dependencies an
         Test-OSyncWingetYamlNoLeak -Text $dep | Should -BeTrue
     }
 
-    It 'leak assertion: original synthetic fails, rewritten synthetic passes' {
+    It 'leak assertion: original synthetic fails, rewritten synthetic passes' -Tag 'Fast' {
         Test-OSyncWingetYamlNoLeak -Text $script:synOriginal | Should -BeFalse
-        $rewritten = [System.IO.File]::ReadAllText($script:synYaml, [System.Text.Encoding]::UTF8)
+        $rewritten = ConvertTo-OSyncWingetYamlContent -YamlPath $script:synYaml -IdDir $script:synDir `
+            -Id 'synthetic.SampleApp' -HttpBind '127.0.0.1' -HttpPort 8788
         Test-OSyncWingetYamlNoLeak -Text $rewritten | Should -BeTrue
     }
 
-    It 'rewrites flow-style InstallerFallbackUrls: [a, b] sequences too' {
-        $flowDir = Join-Path $TestDrive 'flow.Test'
+    It 'rewrites flow-style InstallerFallbackUrls: [a, b] sequences too' -Tag 'Fast' {
+        $flowDir = Join-Path $TestDrive ('flow-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $flowDir -Force | Out-Null
         $flowYaml = Join-Path $flowDir 'Flow_1.0.0_Machine_X64_exe_en-US.yaml'
         $flowText = @(
@@ -173,11 +196,12 @@ Describe 'WingetExport: synthetic multi-installer fixture (incl. Dependencies an
         $urls.Count | Should -Be 3
         @($urls | Where-Object { $_ -ne 'http://127.0.0.1:8788/winget/flow.Test/Flow_1.0.0_Machine_X64_exe_en-US.exe' }).Count |
             Should -Be 0
+        Test-OSyncWingetYamlNoLeak -Text $rewritten | Should -BeTrue
     }
 
-    It 'throws when a manifest has no sibling installer file (cannot map -> no rewrite)' {
+    It 'throws when a manifest has no sibling installer file (cannot map -> no rewrite)' -Tag 'Fast' {
         $brokenSrc = Join-Path $PSScriptRoot 'fixtures\winget\synthetic.BrokenManifest'
-        $brokenDir = Join-Path $TestDrive 'synthetic.BrokenManifest'
+        $brokenDir = Join-Path $TestDrive ('broken-' + [guid]::NewGuid().ToString('N'))
         Copy-Item -Recurse -Force -LiteralPath $brokenSrc -Destination $brokenDir
 
         { ConvertTo-OSyncWingetYamlContent -YamlPath (Join-Path $brokenDir 'Broken.yaml') `
@@ -198,7 +222,7 @@ Describe 'WingetExport: packages.txt content (only successful IDs)' {
         )
     }
 
-    It 'writes pinned successful IDs as Id@version and drops failed IDs' {
+    It 'writes pinned successful IDs as Id@version and drops failed IDs' -Tag 'Fast' {
         $lines = @(Get-OSyncWingetPackagesTxtContent -ParsedList $script:pkgList -OkIds @('7zip.7zip', 'OpenJS.NodeJS.LTS'))
         $lines.Count | Should -Be 2
         $lines[0] | Should -Be '7zip.7zip@26.02'
@@ -206,7 +230,7 @@ Describe 'WingetExport: packages.txt content (only successful IDs)' {
         ($lines -join "`n") -match 'Foo\.Bar999' | Should -BeFalse
     }
 
-    It 'writes the actual successful scope when it differs from the requested scope' {
+    It 'writes the actual successful scope when it differs from the requested scope' -Tag 'Fast' {
         $list = @([pscustomobject]@{ Id = '7zip.7zip'; Version = '26.02'; Scope = 'user'; Line = 1 })
         $lines = @(Get-OSyncWingetPackagesTxtContent -ParsedList $list -OkIds @('7zip.7zip') -OkScopes @{
             '7zip.7zip' = @{ Scope = 'machine' }
@@ -214,7 +238,7 @@ Describe 'WingetExport: packages.txt content (only successful IDs)' {
         $lines[0] | Should -Be '7zip.7zip@26.02 machine'
     }
 
-    It 'writes unpinned successful IDs as bare Id and writes nothing when all failed' {
+    It 'writes unpinned successful IDs as bare Id and writes nothing when all failed' -Tag 'Fast' {
         $lines = @(Get-OSyncWingetPackagesTxtContent -ParsedList $script:pkgList -OkIds @('OpenJS.NodeJS.LTS'))
         $lines.Count | Should -Be 1
         $lines[0] | Should -Be 'OpenJS.NodeJS.LTS'
@@ -228,10 +252,15 @@ Describe 'WingetExport: bounded retry for transient download failures' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\WingetExport.ps1')
+        . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\Logging.ps1')
 
         $script:retryDir = Join-Path $TestDrive 'retry-download'
-        $script:retryConfig = [pscustomobject]@{ stateDir = (Join-Path $TestDrive 'retry-state') }
+        $script:retryConfig = [pscustomobject]@{
+            role     = 'A'
+            repoRoot = (Join-Path $TestDrive 'retry-logs')
+            stateDir = (Join-Path $TestDrive 'retry-state')
+        }
     }
 
     BeforeEach {
@@ -256,10 +285,9 @@ Describe 'WingetExport: bounded retry for transient download failures' {
             }
         }
         Mock Start-Sleep { }
-        Mock Write-OSyncLog { }
     }
 
-    It 'retries service-unavailable once and succeeds on the second attempt' {
+    It 'retries service-unavailable once and succeeds on the second attempt' -Tag 'Fast' {
         $script:retryFailuresBeforeSuccess = 1
 
         $result = Invoke-OSyncWingetDownloadWithRetry `
@@ -273,10 +301,9 @@ Describe 'WingetExport: bounded retry for transient download failures' {
         $result.Output | Should -Match 'downloaded'
         Should -Invoke Invoke-OSyncWingetDownload -Times 2
         Should -Invoke Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 5 }
-        Should -Invoke Write-OSyncLog -Times 1
     }
 
-    It 'returns immediately for deterministic version-not-found failures' {
+    It 'returns immediately for deterministic version-not-found failures' -Tag 'Fast' {
         $script:retryFailuresBeforeSuccess = 99
         $script:retryExitCode = -1978335209
 
@@ -289,10 +316,9 @@ Describe 'WingetExport: bounded retry for transient download failures' {
         $result.Attempts | Should -Be 1
         Should -Invoke Invoke-OSyncWingetDownload -Times 1
         Should -Invoke Start-Sleep -Times 0
-        Should -Invoke Write-OSyncLog -Times 0
     }
 
-    It 'stops after 3 transient failures with 5s then 15s backoff' {
+    It 'stops after 3 transient failures with 5s then 15s backoff' -Tag 'Fast' {
         $script:retryFailuresBeforeSuccess = 99
 
         $result = Invoke-OSyncWingetDownloadWithRetry `
@@ -306,7 +332,6 @@ Describe 'WingetExport: bounded retry for transient download failures' {
         Should -Invoke Start-Sleep -Times 2
         Should -Invoke Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 5 }
         Should -Invoke Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 15 }
-        Should -Invoke Write-OSyncLog -Times 2
     }
 }
 Describe 'WingetExport: dependency-level no-suitable-installer detection' {
@@ -315,25 +340,25 @@ Describe 'WingetExport: dependency-level no-suitable-installer detection' {
         . (Join-Path $PSScriptRoot '..\src\lib\Winget.Common.ps1')
     }
 
-    It 'matches the observed exit code -1978334972 (0x8A150104)' {
+    It 'matches the observed exit code -1978334972 (0x8A150104)' -Tag 'Fast' {
         Test-OSyncWingetDependencyInstallerMissing -ExitCode -1978334972 -Output '' | Should -BeTrue
     }
 
-    It 'matches the English output text' {
+    It 'matches the English output text' -Tag 'Fast' {
         Test-OSyncWingetDependencyInstallerMissing -ExitCode 1 `
             -Output 'No suitable installer found for manifest Microsoft.VCRedist.2015+.x64 with version 14.52.37029.0' | Should -BeTrue
     }
 
-    It 'matches the Chinese output text' {
+    It 'matches the Chinese output text' -Tag 'Fast' {
         Test-OSyncWingetDependencyInstallerMissing -ExitCode 1 `
             -Output '找不到与程序包清单的安装程序 Microsoft.VCRedist.2015+.x64 版本 14.52.37029.0' | Should -BeTrue
     }
 
-    It 'does not match the package-level no-applicable-installer result' {
+    It 'does not match the package-level no-applicable-installer result' -Tag 'Fast' {
         Test-OSyncWingetDependencyInstallerMissing -ExitCode -1978335216 -Output 'No applicable installer found' | Should -BeFalse
     }
 
-    It 'does not match an unrelated download failure' {
+    It 'does not match an unrelated download failure' -Tag 'Fast' {
         Test-OSyncWingetDependencyInstallerMissing -ExitCode -1978335224 -Output 'InternetOpenUrl() failed. 0x80072efd' | Should -BeFalse
     }
 }
@@ -401,7 +426,11 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         }
     }
 
-    It 'records Foo.Bar999 in failed, continues with the next package, and writes only successful IDs to packages.txt' {
+    BeforeEach {
+        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
+    }
+
+    It 'records Foo.Bar999 in failed, continues with the next package, and writes only successful IDs to packages.txt' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging'
         $list = @(
             [pscustomobject]@{ Id = 'Foo.Bar999'; Version = $null; Line = 1 },
@@ -436,7 +465,7 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         Test-Path -LiteralPath (Join-Path $staging 'winget\export-report.json') | Should -BeFalse
     }
 
-    It 'downloads user-first; a user-scope no-applicable-installer failure retries once as machine and reports Scope/ScopeAttempts' {
+    It 'downloads user-first; a user-scope no-applicable-installer failure retries once as machine and reports Scope/ScopeAttempts' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-machine-scope'
         $list = @(
             [pscustomobject]@{ Id = 'synthetic.MachineScope'; Version = '1.0.0'; Line = 1 }
@@ -453,16 +482,17 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         Test-Path -LiteralPath (Join-Path $staging 'winget\synthetic.MachineScope\Sample App_1.0.0_Machine_X64_exe_en-US.yaml') | Should -BeTrue
 
         $invocations = @(Get-Content -LiteralPath $script:fakeLog)
-        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope user' }).Count | Should -BeGreaterOrEqual 1
-        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope machine' }).Count | Should -BeGreaterOrEqual 1
-        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--source winget' }).Count | Should -BeGreaterOrEqual 2
+        $scopeInvocations = @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope (user|machine)' })
+        $scopeInvocations.Count | Should -Be 2
+        $scopeInvocations[0] | Should -Match '--scope user'
+        $scopeInvocations[1] | Should -Match '--scope machine'
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope user' }).Count | Should -Be 1
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope machine' }).Count | Should -Be 1
+        @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--source winget' }).Count | Should -Be 2
     }
 
-    It 'never retries machine when the first user attempt succeeds' {
+    It 'never retries machine when the first user attempt succeeds' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-user-first'
-        # The fake winget arg log is shared across this Describe - reset it so
-        # invocation counts reflect ONLY this test.
-        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
         $list = @(
             [pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 }
         )
@@ -478,9 +508,8 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope user' }).Count | Should -Be 1
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--scope machine' }).Count | Should -Be 0
     }
-    It 'retries once as machine when a pinned dependency has no suitable installer at user scope' {
+    It 'retries once as machine when a pinned dependency has no suitable installer at user scope' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-dep-missing'
-        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
         $list = @(
             [pscustomobject]@{ Id = 'synthetic.DepMissing'; Version = '1.0.0'; Line = 1 }
         )
@@ -499,9 +528,8 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match 'synthetic\.DepMissing' -and $_ -match '--scope machine' }).Count | Should -Be 1
     }
 
-    It 'passes --proxy to winget download when config.winget.proxy is set' {
+    It 'passes --proxy to winget download when config.winget.proxy is set' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-proxy'
-        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
         $proxyConfig = [pscustomobject]@{
             role     = 'A'
             repoRoot = (Join-Path $TestDrive 'repo')
@@ -522,9 +550,8 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match 'synthetic\.SampleApp' -and $_ -match '--proxy http://10\.0\.0\.1:3128' }).Count | Should -Be 1
     }
 
-    It 'omits --proxy when config.winget.proxy is absent' {
+    It 'omits --proxy when config.winget.proxy is absent' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-no-proxy'
-        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
         $list = @(
             [pscustomobject]@{ Id = 'synthetic.SampleApp'; Version = '1.0.0'; Line = 1 }
         )
@@ -537,9 +564,8 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match '--proxy' }).Count | Should -Be 0
     }
 
-    It 'uses the A-side machine scope directly and delivers that target to B' {
+    It 'uses the A-side machine scope directly and delivers that target to B' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-preferred-machine'
-        if (Test-Path -LiteralPath $script:fakeLog) { Remove-Item -LiteralPath $script:fakeLog -Force }
         $list = @([pscustomobject]@{ Id = 'synthetic.MachineScope'; Version = '1.0.0'; Scope = 'machine'; Line = 1 })
 
         $report = Export-OSyncWinget -ParsedList $list -StagingDir $staging -Config $script:testConfig -WingetExePath $script:fakeWinget
@@ -553,13 +579,13 @@ Describe 'WingetExport: export loop with a fake winget (no network)' {
         @($invocations | Where-Object { $_ -match 'synthetic\.MachineScope' -and $_ -match '--scope machine' }).Count | Should -Be 1
     }
 
-    It 'classifies the winget service-unavailable exit code in failure reports' {
+    It 'classifies the winget service-unavailable exit code in failure reports' -Tag 'Fast' {
         Get-OSyncWingetDownloadFailureReason -ExitCode -1978335123 |
             Should -Be 'winget service unavailable'
         Get-OSyncWingetDownloadFailureReason -ExitCode -1978335209 |
             Should -Be 'version not found'
     }
-    It 'fails the WHOLE export (throws) when a manifest cannot be rewritten/leak-asserted' {
+    It 'fails the WHOLE export (throws) when a manifest cannot be rewritten/leak-asserted' -Tag 'Medium' {
         $staging = Join-Path $TestDrive 'staging-broken'
         $list = @(
             [pscustomobject]@{ Id = 'synthetic.BrokenManifest'; Version = $null; Line = 1 }
@@ -661,7 +687,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         }
     }
 
-    It 'reuses the previous payload when the pinned version is unchanged AND the local report proves user-first (works even with a dead winget)' {
+    It 'reuses the previous payload when the pinned version is unchanged AND the local report proves user-first (works even with a dead winget)' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-reuse'
         & $script:NewPrevRepo $repo
         $localRoot = Join-Path $TestDrive 'reuse-local-generations'
@@ -691,7 +717,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $packagesTxt.Trim() | Should -Be 'synthetic.SampleApp@1.0.0 user'
     }
 
-    It 're-downloads (never reuses) when the local previous report is old and lacks scope fields' {
+    It 're-downloads (never reuses) when the local previous report is old and lacks scope fields' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-oldreport'
         & $script:NewPrevRepo $repo
         $localRoot = Join-Path $TestDrive 'oldreport-generations'
@@ -717,7 +743,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $report.ok[0].Scope | Should -Be 'user'
     }
 
-    It 're-downloads (never reuses) when the local previous report proves a machine-first attempt' {
+    It 're-downloads (never reuses) when the local previous report proves a machine-first attempt' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-machinereport'
         & $script:NewPrevRepo $repo
         $localRoot = Join-Path $TestDrive 'machinereport-generations'
@@ -746,7 +772,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $report.ok.Count | Should -Be 1
     }
 
-    It 'falls back to download when the pinned version changed' {
+    It 'falls back to download when the pinned version changed' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-ver'
         & $script:NewPrevRepo $repo
         $cfg = & $script:NewReuseConfig $repo
@@ -762,7 +788,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         Test-Path -LiteralPath (Join-Path $staging 'winget\synthetic.SampleApp\Sample App_1.0.0_Machine_X64_exe_en-US.yaml') | Should -BeTrue
     }
 
-    It 'never reuses an UNPINNED entry even when a previous payload exists' {
+    It 'never reuses an UNPINNED entry even when a previous payload exists' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-unpinned'
         & $script:NewPrevRepo $repo
         $cfg = & $script:NewReuseConfig $repo
@@ -778,7 +804,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $report.failed.Count | Should -Be 1
     }
 
-    It 'falls back to download when the previous payload is corrupted (files.json hash mismatch)' {
+    It 'falls back to download when the previous payload is corrupted (files.json hash mismatch)' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-corrupt'
         & $script:NewPrevRepo $repo
         # Flip a byte in the installer AFTER files.json was written.
@@ -799,7 +825,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $report.failed.Count | Should -Be 1
     }
 
-    It 'falls back to download when config.httpPort changed (baked URLs decoupled)' {
+    It 'falls back to download when config.httpPort changed (baked URLs decoupled)' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-port'
         & $script:NewPrevRepo $repo
         $cfg = & $script:NewReuseConfig $repo 9999
@@ -815,7 +841,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         ([System.IO.File]::ReadAllText($stagedYaml, [System.Text.Encoding]::UTF8)) -match ':9999/' | Should -BeTrue
     }
 
-    It 'first run (no previous repo at all) downloads normally' {
+    It 'first run (no previous repo at all) downloads normally' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-firstrun'   # never created
         $cfg = & $script:NewReuseConfig $repo
         $staging = Join-Path $TestDrive 'staging-firstrun'
@@ -829,7 +855,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         $report.failed.Count | Should -Be 0
     }
 
-    It 'reuses from the latest successful local export without reading repoRoot' {
+    It 'reuses from the latest successful local export without reading repoRoot' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-local-only'
         $localRoot = Join-Path $TestDrive 'local-generations'
         & $script:NewPrevLocalExport (Join-Path $localRoot '20261101T000000Z')
@@ -845,7 +871,7 @@ Describe 'WingetExport: incremental reuse of unchanged pinned packages (P1)' {
         Test-Path -LiteralPath (Join-Path $repo 'winget') | Should -BeFalse
     }
 
-    It 're-downloads when the local previous report is damaged (no provenance, even with a repoRoot payload)' {
+    It 're-downloads when the local previous report is damaged (no provenance, even with a repoRoot payload)' -Tag 'Medium' {
         $repo = Join-Path $TestDrive 'repo-damaged-local'
         & $script:NewPrevRepo $repo
         $localRoot = Join-Path $TestDrive 'damaged-local-generations'

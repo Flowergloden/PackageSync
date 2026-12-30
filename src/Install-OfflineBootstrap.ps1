@@ -46,7 +46,12 @@ param(
     [string]$VerdaccioTaskName = 'PakageSync-Verdaccio',
 
     [Parameter(Mandatory = $false)]
-    [string]$WingetSettingsTaskName = 'PakageSync-WingetSettings-OneShot'
+    [string]$WingetSettingsTaskName = 'PakageSync-WingetSettings-OneShot',
+
+    # Test/E2E seam: when non-empty, overrides the step 6 tool landing root
+    # (default C:\PakageSync is unchanged when omitted).
+    [Parameter(Mandatory = $false)]
+    [string]$ToolLandingRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,7 +97,8 @@ if (-not $WhatIf) {
 
 try {
     $result = Invoke-OSyncBootstrap -Config $config -WhatIf:$WhatIf `
-        -VerdaccioTaskName $VerdaccioTaskName -WingetSettingsTaskName $WingetSettingsTaskName
+        -VerdaccioTaskName $VerdaccioTaskName -WingetSettingsTaskName $WingetSettingsTaskName `
+        -ToolLandingRoot $ToolLandingRoot
     if ($result.Success) {
         Write-Host "Install-OfflineBootstrap: SUCCESS (bootstrapped=$($result.Bootstrapped), repo exportedAtUtc=$($result.ExportedAtUtc))."
         foreach ($step in $result.Steps) {

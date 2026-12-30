@@ -218,14 +218,24 @@ function Test-OSyncTrustedDirOwner {
     # member of the local Administrators group. This is the anti-poisoning
     # gate (Oracle r3-M4): an unprivileged user who pre-creates a directory
     # becomes its owner and must fail the check.
-    param([Parameter(Mandatory = $true)][string]$Dir)
-    $owner = $null
-    try { $owner = (Get-Acl -LiteralPath $Dir -ErrorAction Stop).Owner } catch { return $false }
-    try {
-        $ownerSid = (New-Object System.Security.Principal.NTAccount($owner)).Translate([System.Security.Principal.SecurityIdentifier])
+    # -OwnerSid is a test seam: when supplied it replaces the Get-Acl + NTAccount
+    # owner lookup so unit tests exercise the SID policy without host identity.
+    param(
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [Parameter(Mandatory = $false)][string]$OwnerSid
+    )
+    if (-not [string]::IsNullOrWhiteSpace($OwnerSid)) {
+        $sidValue = $OwnerSid
     }
-    catch { return $false }
-    $sidValue = $ownerSid.Value
+    else {
+        $owner = $null
+        try { $owner = (Get-Acl -LiteralPath $Dir -ErrorAction Stop).Owner } catch { return $false }
+        try {
+            $ownerSidObj = (New-Object System.Security.Principal.NTAccount($owner)).Translate([System.Security.Principal.SecurityIdentifier])
+        }
+        catch { return $false }
+        $sidValue = $ownerSidObj.Value
+    }
     if ($sidValue -eq 'S-1-5-18' -or $sidValue -eq 'S-1-5-32-544') { return $true }
     $admins = @(Get-LocalGroupMember -Group 'Administrators' -ErrorAction SilentlyContinue)
     foreach ($a in $admins) {
@@ -1002,6 +1012,20 @@ function Get-OSyncVerdaccioTaskAction {
     }
 }
 
+function Test-OSyncScheduledTaskActionMatch {
+    # Pure rule for step 4 idempotent task registration: the existing task's
+    # first action matches the desired Execute and Arguments (case-insensitive).
+    param(
+        [Parameter(Mandatory = $false)]$ExistingTask,
+        [Parameter(Mandatory = $true)]$DesiredAction
+    )
+    if ($null -eq $ExistingTask -or $null -eq $ExistingTask.Actions) { return $false }
+    $actions = @($ExistingTask.Actions)
+    if ($actions.Count -eq 0) { return $false }
+    $act = $actions[0]
+    return ($act.Execute -ieq $DesiredAction.Execute -and $act.Arguments -ieq $DesiredAction.Arguments)
+}
+
 function Invoke-OSyncBootstrapStepNpm {
     [CmdletBinding()]
     param(
@@ -1042,15 +1066,12 @@ function Invoke-OSyncBootstrapStepNpm {
     # already exists; re-register when the action changed (e.g. port/stateDir).
     $existing = Get-ScheduledTask -TaskName $VerdaccioTaskName -ErrorAction SilentlyContinue
     $registered = $false
-    if ($null -ne $existing -and $existing.Actions.Count -gt 0) {
-        $act = $existing.Actions[0]
-        if ($act.Execute -ieq $desired.Execute -and $act.Arguments -ieq $desired.Arguments) {
-            Write-OSyncLog -Category 'bootstrap' -Level Info -Message "step 4: task '$VerdaccioTaskName' already registered with the identical action - skipping registration." -Config $Config | Out-Null
-        }
-        else {
-            Write-OSyncLog -Category 'bootstrap' -Level Info -Message "step 4: task '$VerdaccioTaskName' exists but its action changed - re-registering." -Config $Config | Out-Null
-            $registered = $true
-        }
+    if (Test-OSyncScheduledTaskActionMatch -ExistingTask $existing -DesiredAction $desired) {
+        Write-OSyncLog -Category 'bootstrap' -Level Info -Message "step 4: task '$VerdaccioTaskName' already registered with the identical action - skipping registration." -Config $Config | Out-Null
+    }
+    elseif ($null -ne $existing -and $null -ne $existing.Actions -and @($existing.Actions).Count -gt 0) {
+        Write-OSyncLog -Category 'bootstrap' -Level Info -Message "step 4: task '$VerdaccioTaskName' exists but its action changed - re-registering." -Config $Config | Out-Null
+        $registered = $true
     }
     else {
         $registered = $true
@@ -1561,7 +1582,8 @@ function Invoke-OSyncBootstrap {
         [Parameter(Mandatory = $false)][string]$RepoRoot,
         [switch]$WhatIf,
         [Parameter(Mandatory = $false)][string]$VerdaccioTaskName = 'PakageSync-Verdaccio',
-        [Parameter(Mandatory = $false)][string]$WingetSettingsTaskName = 'PakageSync-WingetSettings-OneShot'
+        [Parameter(Mandatory = $false)][string]$WingetSettingsTaskName = 'PakageSync-WingetSettings-OneShot',
+        [Parameter(Mandatory = $false)][string]$ToolLandingRoot
     )
 
     $result = [pscustomobject]@{
@@ -1691,7 +1713,14 @@ function Invoke-OSyncBootstrap {
         $steps += $sBun
 
         # Step 6: tool landing + C:\PakageSync family + micro launcher (always).
-        $s6 = Invoke-OSyncBootstrapStepToolLanding -Config $Config -Root $bw -WhatIf:$WhatIf
+        # -ToolLandingRoot redirects the landing root for isolated QA/E2E runs;
+        # omitted or blank keeps Step 6's default C:\PakageSync untouched.
+        if (-not [string]::IsNullOrWhiteSpace($ToolLandingRoot)) {
+            $s6 = Invoke-OSyncBootstrapStepToolLanding -Config $Config -Root $bw -LandingRoot $ToolLandingRoot -WhatIf:$WhatIf
+        }
+        else {
+            $s6 = Invoke-OSyncBootstrapStepToolLanding -Config $Config -Root $bw -WhatIf:$WhatIf
+        }
         $steps += $s6
 
         # Step 7: bootstrapped = true (only when every enabled step succeeded).

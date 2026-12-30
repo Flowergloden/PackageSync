@@ -53,17 +53,19 @@
   starts, the driver aborts with a clear message instead of producing a false
   scenario result.
 
-  UNIFIED TEARDOWN (runs in finally, also on failure):
-    1. unregister ALL temporary/QA scheduled tasks (never the production
-       'PakageSync-Export' task - the A-side export task is left untouched and
-       NEVER triggered),
-    2. delete the temp dirs,
-    3. restore A's built-in npmrc (<nodeInstallDir>\node_modules\npm\npmrc) and
-       the machine-level NPM_CONFIG_REGISTRY env var to the pre-run baseline.
+  UNIFIED TEARDOWN (runs in outer finally, also on failure, before DoneFile):
+    1. unregister ONLY the tasks recorded in $script:CreatedTaskNames (no
+       machine-wide name pattern scan; production tasks and parallel QA tasks
+       are never touched),
+    2. restore A's built-in npmrc (<nodeInstallDir>\node_modules\npm\npmrc),
+       restore or remove the .osyncbak file according to its exact pre-run
+       presence/bytes, and restore the machine NPM_CONFIG_REGISTRY env var;
+       any restore mismatch is asserted into FailCount,
+    3. delete the temp dirs (unless -KeepArtifacts) and assert cleanup.
 
-  FULL REGRESSION: `Invoke-Pester tests\ -PassThru` runs LAST in a child
-  powershell.exe 5.1 (-ExecutionPolicy Bypass); the pass/fail markers are
-  parsed and the full output is appended to the evidence file.
+  FULL REGRESSION: opt-in via -RunFullRegression (default OFF). When enabled,
+  `Invoke-Pester tests\ -PassThru` runs LAST in a child powershell.exe 5.1
+  (-ExecutionPolicy Bypass); the pass/fail markers and exit code are asserted.
 
   Requires elevation. When launched without an admin token the script
   self-relaunches via Start-Process -Verb RunAs (this machine auto-elevates
@@ -72,7 +74,7 @@
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\tests\e2e\Invoke-E2EFailureMatrix.ps1
         [-LandingRoot <dir>] [-EvidencePath <file>] [-DoneFile <file>]
-        [-KeepArtifacts] [-SkipPester]
+        [-KeepArtifacts] [-RunFullRegression]
 #>
 
 [CmdletBinding()]
@@ -90,8 +92,8 @@ param(
     # Keep all temp artifacts (default: the landing dir is deleted at the end).
     [switch]$KeepArtifacts,
 
-    # Dev aid: skip the final Invoke-Pester tests\ full regression.
-    [switch]$SkipPester
+    # Opt-in: run the full Invoke-Pester tests\ regression at the end.
+    [switch]$RunFullRegression
 )
 
 $ErrorActionPreference = 'Stop'
@@ -113,7 +115,13 @@ $script:ApplyLib = ''
 # A-side env baseline recorded at start for the unified teardown restore.
 $script:NpmrcPath = ''
 $script:NpmrcBaselineBytes = $null
+$script:NpmrcBaselinePresent = $false
+$script:NpmrcBakBaselineBytes = $null
+$script:NpmrcBakBaselinePresent = $false
+$script:NpmrcBakBackupFile = ''
+$script:BaselineCaptured = $false
 $script:EnvVarBaseline = $null
+$script:CreatedTaskNames = @()
 
 # ---------------------------------------------------------------------------
 # evidence + assertion helpers
@@ -447,6 +455,42 @@ function Invoke-E2EEntryRound {
     return [pscustomobject]@{ ExitCode = $p.ExitCode; OutText = $outText; ErrText = $errText }
 }
 
+function Resolve-E2ENpmrcPath {
+    # Same carrier as product NpmApply: <nodeInstallDir>\node_modules\npm\npmrc,
+    # where nodeInstallDir comes from the HKLM machine PATH (node.exe present).
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if (-not [string]::IsNullOrWhiteSpace($machinePath)) {
+        foreach ($dir in ($machinePath -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+            $d = $dir.Trim()
+            $candidate = Join-Path $d 'node_modules\npm\npmrc'
+            if ((Test-Path -LiteralPath (Join-Path $d 'node.exe') -PathType Leaf) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                return $candidate
+            }
+        }
+    }
+    $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($null -ne $nodeCmd -and -not [string]::IsNullOrWhiteSpace($nodeCmd.Source)) {
+        $fallback = Join-Path (Split-Path -Parent $nodeCmd.Source) 'node_modules\npm\npmrc'
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
+    throw 'FailureMatrix: builtin npmrc not found under any node.exe directory from the machine PATH.'
+}
+
+function Write-E2EDoneFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][int]$ExitCode
+    )
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = $Path + '.tmp.' + $PID
+    [System.IO.File]::WriteAllText($tmp, ("EXIT={0}`r`n" -f $ExitCode), $script:Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
 # ---------------------------------------------------------------------------
 # unified teardown (runs in finally, also on failure)
 # ---------------------------------------------------------------------------
@@ -454,66 +498,112 @@ function Invoke-E2ETeardown {
     Write-Evidence ""
     Write-Evidence "===== UNIFIED TEARDOWN ====="
 
-    # 1. unregister ALL temporary/QA scheduled tasks (never the production
-    #    'PakageSync-Export' or the B-role task names - only QA-marked ones).
-    $qaPattern = '^PakageSync-.*(?i:qa)'
-    $candidates = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
-            $_.TaskName -match $qaPattern -and $_.TaskName -ne 'PakageSync-Export' })
-    foreach ($t in $candidates) {
-        try {
-            Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction Stop
-            Write-Evidence "unregistered QA scheduled task: $($t.TaskName)"
-        }
-        catch {
-            Write-Evidence "WARN: could not unregister $($t.TaskName): $($_.Exception.Message)"
-        }
-    }
-    if ($candidates.Count -eq 0) { Write-Evidence "no QA/temporary scheduled tasks to unregister" }
-
-    # 2. restore A's built-in npmrc + machine-level NPM_CONFIG_REGISTRY to the
-    #    pre-run baseline (the apply failure paths never reached the write, but
-    #    a defensive restore is mandated by the plan's unified teardown).
-    if (-not [string]::IsNullOrWhiteSpace($script:NpmrcPath) -and (Test-Path -LiteralPath $script:NpmrcPath -PathType Leaf)) {
-        $currentBytes = [System.IO.File]::ReadAllBytes($script:NpmrcPath)
-        if ($null -eq $script:NpmrcBaselineBytes -or -not ([System.Linq.Enumerable]::SequenceEqual($currentBytes, $script:NpmrcBaselineBytes))) {
+    # 1. unregister ONLY tasks this script explicitly created/recorded.
+    try {
+        $taskNames = @($script:CreatedTaskNames | Select-Object -Unique)
+        foreach ($taskName in $taskNames) {
+            if ([string]::IsNullOrWhiteSpace($taskName)) { continue }
             try {
-                [System.IO.File]::WriteAllBytes($script:NpmrcPath, $script:NpmrcBaselineBytes)
-                Write-Evidence "restored built-in npmrc to the pre-run baseline: $script:NpmrcPath"
+                if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+                    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+                    Write-Evidence "unregistered recorded QA scheduled task: $taskName"
+                }
             }
             catch {
-                Write-Evidence "WARN: npmrc restore failed: $($_.Exception.Message)"
+                Assert-E2E $false "teardown: recorded QA task '$taskName' unregistered" "($($_.Exception.Message))"
             }
+            Assert-E2E ($null -eq (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) "teardown: recorded QA task '$taskName' absent"
         }
-        else {
-            Write-Evidence "built-in npmrc unchanged from the pre-run baseline (no restore needed)"
-        }
-        $bak = $script:NpmrcPath + '.osyncbak'
-        if (Test-Path -LiteralPath $bak -PathType Leaf) {
-            Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
-            Write-Evidence "removed npmrc .osyncbak backup"
-        }
+        if ($taskNames.Count -eq 0) { Write-Evidence "no recorded QA tasks to unregister" }
     }
-    $currentEnv = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
-    if ($currentEnv -ne $script:EnvVarBaseline) {
+    catch {
+        Assert-E2E $false 'teardown: task cleanup completed without error' "($($_.Exception.Message))"
+    }
+
+    # 2. restore A's built-in npmrc + .osyncbak + machine NPM_CONFIG_REGISTRY to
+    #    their exact pre-run presence/bytes (baseline capture must have succeeded).
+    if ($script:BaselineCaptured) {
         try {
-            [Environment]::SetEnvironmentVariable('NPM_CONFIG_REGISTRY', $script:EnvVarBaseline, 'Machine')
-            Write-Evidence "restored machine NPM_CONFIG_REGISTRY to [$($script:EnvVarBaseline)]"
+            if ($script:NpmrcBaselinePresent) {
+                $currentBytes = [System.IO.File]::ReadAllBytes($script:NpmrcPath)
+                if (-not ([System.Linq.Enumerable]::SequenceEqual([byte[]]$currentBytes, [byte[]]$script:NpmrcBaselineBytes))) {
+                    [System.IO.File]::WriteAllBytes($script:NpmrcPath, $script:NpmrcBaselineBytes)
+                }
+            }
+            elseif (Test-Path -LiteralPath $script:NpmrcPath -PathType Leaf) {
+                Remove-Item -LiteralPath $script:NpmrcPath -Force -ErrorAction Stop
+            }
+            $npmrcNowPresent = Test-Path -LiteralPath $script:NpmrcPath -PathType Leaf
+            $npmrcOk = ($npmrcNowPresent -eq $script:NpmrcBaselinePresent)
+            if ($npmrcOk -and $script:NpmrcBaselinePresent) {
+                $nowBytes = [System.IO.File]::ReadAllBytes($script:NpmrcPath)
+                $npmrcOk = [System.Linq.Enumerable]::SequenceEqual([byte[]]$nowBytes, [byte[]]$script:NpmrcBaselineBytes)
+            }
+            Assert-E2E $npmrcOk 'teardown: built-in npmrc restored to baseline bytes/presence'
         }
         catch {
-            Write-Evidence "WARN: machine env restore failed: $($_.Exception.Message)"
+            Assert-E2E $false 'teardown: built-in npmrc restore succeeded' "($($_.Exception.Message))"
+        }
+
+        try {
+            $bak = $script:NpmrcPath + '.osyncbak'
+            if ($script:NpmrcBakBaselinePresent) {
+                [byte[]]$bakBackup = [System.IO.File]::ReadAllBytes($script:NpmrcBakBackupFile)
+                [byte[]]$bakNow = [byte[]]@()
+                if (Test-Path -LiteralPath $bak -PathType Leaf) { $bakNow = [System.IO.File]::ReadAllBytes($bak) }
+                if (-not ([System.Linq.Enumerable]::SequenceEqual([byte[]]$bakNow, [byte[]]$bakBackup))) {
+                    [System.IO.File]::WriteAllBytes($bak, $bakBackup)
+                }
+            }
+            elseif (Test-Path -LiteralPath $bak -PathType Leaf) {
+                Remove-Item -LiteralPath $bak -Force -ErrorAction Stop
+            }
+            $bakNowPresent = Test-Path -LiteralPath $bak -PathType Leaf
+            $bakOk = ($bakNowPresent -eq $script:NpmrcBakBaselinePresent)
+            if ($bakOk -and $script:NpmrcBakBaselinePresent) {
+                $bakNowBytes = [System.IO.File]::ReadAllBytes($bak)
+                $origBakBytes = [System.IO.File]::ReadAllBytes($script:NpmrcBakBackupFile)
+                $bakOk = [System.Linq.Enumerable]::SequenceEqual([byte[]]$bakNowBytes, [byte[]]$origBakBytes)
+            }
+            Assert-E2E $bakOk 'teardown: .osyncbak restored to baseline bytes/presence (never blindly deleted)'
+        }
+        catch {
+            Assert-E2E $false 'teardown: .osyncbak restore succeeded' "($($_.Exception.Message))"
+        }
+
+        try {
+            $currentEnv = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
+            if (-not [string]::Equals($currentEnv, $script:EnvVarBaseline, [StringComparison]::Ordinal)) {
+                [Environment]::SetEnvironmentVariable('NPM_CONFIG_REGISTRY', $script:EnvVarBaseline, 'Machine')
+            }
+            $envAfter = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
+            Assert-E2E ([string]::Equals($envAfter, $script:EnvVarBaseline, [StringComparison]::Ordinal)) 'teardown: machine NPM_CONFIG_REGISTRY restored to baseline' "(now='$envAfter' baseline='$($script:EnvVarBaseline)')"
+        }
+        catch {
+            Assert-E2E $false 'teardown: machine NPM_CONFIG_REGISTRY restore succeeded' "($($_.Exception.Message))"
         }
     }
     else {
-        Write-Evidence "machine NPM_CONFIG_REGISTRY unchanged from the pre-run baseline ([$currentEnv])"
+        Write-Evidence 'teardown: baseline capture did not complete - left machine npmrc/.osyncbak/env untouched (main failure already counted)'
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($script:NpmrcBakBackupFile) -and (Test-Path -LiteralPath $script:NpmrcBakBackupFile -PathType Leaf)) {
+        try { Remove-Item -LiteralPath $script:NpmrcBakBackupFile -Force -ErrorAction Stop } catch { }
     }
 
     # 3. delete the temp dirs.
-    if (-not $KeepArtifacts) {
-        Write-Evidence "self-cleanup: removing landing dir $script:LandingRoot"
-        Remove-Item -LiteralPath $script:LandingRoot -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        if (-not $KeepArtifacts) {
+            Write-Evidence "self-cleanup: removing landing dir $script:LandingRoot"
+            Remove-Item -LiteralPath $script:LandingRoot -Recurse -Force -ErrorAction SilentlyContinue
+            Assert-E2E (-not (Test-Path -LiteralPath $script:LandingRoot)) 'teardown: landing dir removed' "($script:LandingRoot)"
+        }
+        else {
+            Write-Evidence "KeepArtifacts set - landing dir retained: $script:LandingRoot"
+        }
     }
-    else {
-        Write-Evidence "KeepArtifacts set - landing dir retained: $script:LandingRoot"
+    catch {
+        Assert-E2E $false 'teardown: temp dir cleanup succeeded' "($($_.Exception.Message))"
     }
 }
 
@@ -760,6 +850,7 @@ function Test-E2EScenario5 {
     $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/d /c exit 0'
     $trigger = New-ScheduledTaskTrigger -Daily -At (Get-Date '2035-01-01T02:00:00')
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+    if ($script:CreatedTaskNames -notcontains $script:VerdaccioQaTask) { $script:CreatedTaskNames += $script:VerdaccioQaTask }
     Register-ScheduledTask -TaskName $script:VerdaccioQaTask -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
     Write-Evidence "registered temp scheduled task '$script:VerdaccioQaTask' (harmless action)."
 
@@ -801,7 +892,7 @@ function Test-E2EScenario5 {
 
     # teardown the temp task now (also covered by the unified teardown)
     if (Get-ScheduledTask -TaskName $script:VerdaccioQaTask -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $script:VerdaccioQaTask -Confirm:$false
+        Unregister-ScheduledTask -TaskName $script:VerdaccioQaTask -Confirm:$false -ErrorAction Stop
         Write-Evidence "unregistered '$script:VerdaccioQaTask'."
     }
 }
@@ -868,17 +959,19 @@ function Invoke-E2EPesterRegression {
     $runnerBody = @"
 `$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+`$pesterDirs = @(`Get-Module -Name Pester -ListAvailable | Where-Object { `$_.Version -ge [version]'5.0.0' } | Sort-Object Version -Descending | ForEach-Object { `$_.ModuleBase }) + @((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules\Pester\5.9.1'))
+foreach (`$pd in `$pesterDirs) { if ((Test-Path -LiteralPath (Join-Path `$pd 'Pester.psd1')) -and (Test-Path -LiteralPath (Join-Path `$pd 'Pester.ps1'))) { Import-Module (Join-Path `$pd 'Pester.psd1') -Force; break } }
 `$r = Invoke-Pester -Path '$repo\tests' -PassThru -Output Normal
 Write-Output ''
 Write-Output ("PESTER_PASSED=`$(`$r.PassedCount)")
 Write-Output ("PESTER_FAILED=`$(`$r.FailedCount)")
 Write-Output ("PESTER_SKIPPED=`$(`$r.SkippedCount)")
 Write-Output ("PESTER_TOTAL=`$(`$r.TotalCount)")
-if (`$r.FailedCount -gt 0) { exit 1 } else { exit 0 }
+if (`$r.FailedCount -gt 0 -or `$r.PassedCount -le 0) { exit 1 } else { exit 0 }
 "@
     [System.IO.File]::WriteAllText($runner, $runnerBody, $script:Utf8Bom)
-    $out = Join-Path $env:TEMP 'osync-e2e23-pester.out.log'
-    $err = Join-Path $env:TEMP 'osync-e2e23-pester.err.log'
+    $out = Join-Path $script:LandingRoot 'pester-run.out.log'
+    $err = Join-Path $script:LandingRoot 'pester-run.err.log'
     $t0 = Get-Date
     $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $runner)) `
@@ -940,36 +1033,49 @@ if ([string]::IsNullOrWhiteSpace($EvidencePath)) {
 if ([string]::IsNullOrWhiteSpace($DoneFile)) {
     $DoneFile = Join-Path $env:TEMP 'osync-e2e-23.done'
 }
+if (Test-Path -LiteralPath $DoneFile -PathType Leaf) {
+    Remove-Item -LiteralPath $DoneFile -Force -ErrorAction Stop
+}
 
 $script:LandingRoot = $LandingRoot
 $script:EvidencePath = $EvidencePath
-
-# record the A-side env baseline BEFORE anything runs (unified teardown restores)
-$script:NpmrcPath = Join-Path 'C:\Program Files\nodejs\node_modules\npm' 'npmrc'
-if (Test-Path -LiteralPath $script:NpmrcPath -PathType Leaf) {
-    $script:NpmrcBaselineBytes = [System.IO.File]::ReadAllBytes($script:NpmrcPath)
-}
-else {
-    $script:NpmrcBaselineBytes = [byte[]]@()
-}
-$script:EnvVarBaseline = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
-
-Write-Evidence "===== todo 23 E2E failure matrix + regression start: $([datetime]::UtcNow.ToString('o')) ====="
-Write-Evidence "repo root (module source): $repo"
-Write-Evidence "landing root: $LandingRoot"
-Write-Evidence "evidence: $EvidencePath"
-Write-Evidence "elevated: $isAdmin"
-Write-Evidence "D:\OfflineRepo exists (must stay untouched): $(Test-Path -LiteralPath 'D:\OfflineRepo')"
-Write-Evidence "C:\OfflineRepo exists (must stay untouched): $(Test-Path -LiteralPath 'C:\OfflineRepo')"
-Write-Evidence "C:\ProgramData\PakageSync exists (must stay untouched): $(Test-Path -LiteralPath 'C:\ProgramData\PakageSync')"
-Write-Evidence "C:\PakageSync exists (self-refresh target - must stay untouched): $(Test-Path -LiteralPath 'C:\PakageSync')"
-Write-Evidence "production task 'PakageSync-Export' exists (must stay untriggered): $($null -ne (Get-ScheduledTask -TaskName 'PakageSync-Export' -ErrorAction SilentlyContinue))"
-Write-Evidence "port 8788 free (owned by this E2E): $(Test-PortFree -Port 8788)"
-Write-Evidence "port 4873 free (owned by this E2E): $(Test-PortFree -Port 4873)"
-Write-Evidence "machine NPM_CONFIG_REGISTRY baseline: [$($script:EnvVarBaseline)]"
-Write-Evidence "built-in npmrc baseline: $script:NpmrcPath ($($script:NpmrcBaselineBytes.Length) bytes)"
+$script:MainFailed = $false
 
 try {
+    # record the A-side env + .osyncbak baseline INSIDE try before any scenario runs
+    $script:NpmrcPath = Resolve-E2ENpmrcPath
+    $script:NpmrcBaselinePresent = Test-Path -LiteralPath $script:NpmrcPath -PathType Leaf
+    if ($script:NpmrcBaselinePresent) {
+        $script:NpmrcBaselineBytes = [System.IO.File]::ReadAllBytes($script:NpmrcPath)
+    }
+    else {
+        $script:NpmrcBaselineBytes = [byte[]]@()
+    }
+    $bakPath = $script:NpmrcPath + '.osyncbak'
+    $script:NpmrcBakBaselinePresent = Test-Path -LiteralPath $bakPath -PathType Leaf
+    $script:NpmrcBakBackupFile = Join-Path $env:TEMP ("osync-e2e23-npmrcbak-" + [guid]::NewGuid().ToString('N') + '.bak')
+    if ($script:NpmrcBakBaselinePresent) {
+        $script:NpmrcBakBaselineBytes = [System.IO.File]::ReadAllBytes($bakPath)
+        [System.IO.File]::WriteAllBytes($script:NpmrcBakBackupFile, $script:NpmrcBakBaselineBytes)
+    }
+    $script:EnvVarBaseline = [Environment]::GetEnvironmentVariable('NPM_CONFIG_REGISTRY', 'Machine')
+    $script:BaselineCaptured = $true
+
+    Write-Evidence "===== todo 23 E2E failure matrix + regression start: $([datetime]::UtcNow.ToString('o')) ====="
+    Write-Evidence "repo root (module source): $repo"
+    Write-Evidence "landing root: $LandingRoot"
+    Write-Evidence "evidence: $EvidencePath"
+    Write-Evidence "elevated: $isAdmin"
+    Write-Evidence "D:\OfflineRepo exists (must stay untouched): $(Test-Path -LiteralPath 'D:\OfflineRepo')"
+    Write-Evidence "C:\OfflineRepo exists (must stay untouched): $(Test-Path -LiteralPath 'C:\OfflineRepo')"
+    Write-Evidence "C:\ProgramData\PakageSync exists (must stay untouched): $(Test-Path -LiteralPath 'C:\ProgramData\PakageSync')"
+    Write-Evidence "C:\PakageSync exists (self-refresh target - must stay untouched): $(Test-Path -LiteralPath 'C:\PakageSync')"
+    Write-Evidence "production task 'PakageSync-Export' exists (must stay untriggered): $($null -ne (Get-ScheduledTask -TaskName 'PakageSync-Export' -ErrorAction SilentlyContinue))"
+    Write-Evidence "port 8788 free (owned by this E2E): $(Test-PortFree -Port 8788)"
+    Write-Evidence "port 4873 free (owned by this E2E): $(Test-PortFree -Port 4873)"
+    Write-Evidence "machine NPM_CONFIG_REGISTRY baseline: [$($script:EnvVarBaseline)]"
+    Write-Evidence "built-in npmrc baseline: $script:NpmrcPath ($($script:NpmrcBaselineBytes.Length) bytes); .osyncbak baseline present=$script:NpmrcBakBaselinePresent"
+
     New-Item -ItemType Directory -Path $script:LandingRoot -Force | Out-Null
     $script:LandingRoot = (Get-Item -LiteralPath $script:LandingRoot).FullName
 
@@ -988,29 +1094,40 @@ try {
     Test-E2EScenario5
     Test-E2EScenario6
 
-    if (-not $SkipPester) {
+    if ($RunFullRegression) {
         Invoke-E2EPesterRegression
     }
     else {
-        Write-Evidence "SKIP: full Pester regression (-SkipPester)"
+        Write-Evidence "SKIP: full Pester regression (default off; pass -RunFullRegression to enable)"
     }
-
-    $overall = ($script:FailCount -eq 0)
-    Write-Evidence ""
-    Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$script:PassCount fail=$script:FailCount) ====="
-
-    [System.IO.File]::WriteAllText($DoneFile, "EXIT=$(if ($overall) { 0 } else { 1 })`r`n", $script:Utf8NoBom)
-    exit $(if ($overall) { 0 } else { 1 })
 }
 catch {
+    $script:MainFailed = $true
+    $script:FailCount++
     $err = $_.Exception.Message
     Write-Evidence "E2E FATAL: $err"
-    try {
-        [System.IO.File]::WriteAllText($DoneFile, "EXIT=1`r`n", $script:Utf8NoBom)
-    }
-    catch { }
-    exit 1
+    Write-Evidence "E2E FATAL STACK: $($_.ScriptStackTrace)"
 }
 finally {
-    Invoke-E2ETeardown
+    try {
+        Invoke-E2ETeardown
+    }
+    catch {
+        $script:FailCount++
+        Write-Evidence "teardown threw: $($_.Exception.Message)"
+    }
 }
+
+$overall = ($script:FailCount -eq 0) -and (-not $script:MainFailed)
+$exitCode = 1
+if ($overall) { $exitCode = 0 }
+Write-Evidence ""
+Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$script:PassCount fail=$script:FailCount) ====="
+try {
+    Write-E2EDoneFile -Path $DoneFile -ExitCode $exitCode
+}
+catch {
+    Write-Error "failed to write DoneFile '$DoneFile': $($_.Exception.Message)"
+    exit 1
+}
+exit $exitCode

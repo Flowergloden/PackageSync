@@ -93,6 +93,9 @@ $script:ExportScript = ''
 $script:ConfigOut = ''
 $script:RepoRoot = ''
 $script:StagingRoot = ''
+$script:LandingRoot = ''
+$script:LastExportTimedOut = $false
+$script:DenyAclApplied = $false
 
 # ---------------------------------------------------------------------------
 # evidence + assertion helpers
@@ -283,8 +286,10 @@ function Invoke-ExportRun {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][string]$OutLog,
-        [Parameter(Mandatory = $true)][string]$ErrLog
+        [Parameter(Mandatory = $true)][string]$ErrLog,
+        [Parameter(Mandatory = $false)][int]$TimeoutMs = 5400000
     )
+    $script:LastExportTimedOut = $false
     $argList = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
         '-File', ('"{0}"' -f $script:ExportScript),
@@ -292,10 +297,73 @@ function Invoke-ExportRun {
         '-Category', 'winget,pip,npm,dotfiles'
     )
     Write-Evidence "  command: powershell.exe $($argList -join ' ')"
-    $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-        -ArgumentList $argList -Wait -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
-    return [int]$p.ExitCode
+    $argString = (($argList | ForEach-Object {
+        if ($_ -match '\s' -and -not ($_.StartsWith('"') -and $_.EndsWith('"'))) { '"' + $_ + '"' } else { $_ }
+    }) -join ' ')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+    $psi.Arguments = $argString
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $exited = $proc.WaitForExit($TimeoutMs)
+    $exitCode = -1
+    if ($exited) {
+        $exitCode = $proc.ExitCode
+    }
+    else {
+        $script:LastExportTimedOut = $true
+        Write-Evidence "  export '$Name' TIMED OUT after $TimeoutMs ms - terminating child process tree (PID $($proc.Id))"
+        try { $null = & taskkill.exe /PID $proc.Id /T /F 2>&1 } catch { }
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+        $null = $proc.WaitForExit(10000)
+    }
+    $outText = ''; $errText = ''
+    try { $outText = $outTask.Result } catch { }
+    try { $errText = $errTask.Result } catch { }
+    try { [System.IO.File]::WriteAllText($OutLog, $outText, $script:Utf8NoBom) } catch { }
+    try { [System.IO.File]::WriteAllText($ErrLog, $errText, $script:Utf8NoBom) } catch { }
+    return [int]$exitCode
+}
+
+function Remove-E2EDenyAcl {
+    # Removes ONLY the explicit Deny ACEs for the exact SID this script added
+    # (S-1-1-0 = Everyone) and verifies none of those remain on the directory.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $false)][string]$Sid = 'S-1-1-0'
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $denyType = [System.Security.AccessControl.AccessControlType]::Deny
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $rules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq $denyType -and $_.IdentityReference.Value -eq $Sid })
+    foreach ($r in $rules) { $acl.RemoveAccessRuleSpecific($r) }
+    if ($rules.Count -gt 0) {
+        Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    }
+    $after = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $remaining = @($after.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq $denyType -and $_.IdentityReference.Value -eq $Sid })
+    return ($remaining.Count -eq 0)
+}
+
+function Write-E2EDoneFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][int]$ExitCode
+    )
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = $Path + '.tmp.' + $PID
+    [System.IO.File]::WriteAllText($tmp, ("EXIT={0}`r`n" -f $ExitCode), $script:Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 # Appends the tail of a run log (if present) to the evidence.
@@ -340,6 +408,9 @@ if ([string]::IsNullOrWhiteSpace($EvidencePath)) {
 }
 if ([string]::IsNullOrWhiteSpace($DoneFile)) {
     $DoneFile = Join-Path $env:TEMP 'osync-e2e-18.done'
+}
+if (Test-Path -LiteralPath $DoneFile -PathType Leaf) {
+    Remove-Item -LiteralPath $DoneFile -Force -ErrorAction Stop
 }
 
 $script:LandingRoot = $LandingRoot
@@ -635,78 +706,111 @@ try {
     if (-not $SkipFailureScenario) {
         Write-Evidence ""
         Write-Evidence "=== FAILURE SCENARIO: icacls DENY-write on repoRoot -> export must fail explicitly ==="
-        $repairTarget = Join-Path $script:RepoRoot 'winget\packages.txt'
-        Remove-Item -LiteralPath $repairTarget -Force -ErrorAction Stop
-        Write-Evidence "removed $repairTarget before the ACL gate so the export has a required repair write"
-        Write-Evidence "deny Everyone:(OI)(CI)(WD,AD,DC) on $script:RepoRoot"
-        & icacls.exe $script:RepoRoot /deny "*S-1-1-0:(OI)(CI)(WD,AD,DC)" | Out-Null
-        Assert-E2EFatal ($LASTEXITCODE -eq 0) 'icacls DENY-write applied' "(exit $LASTEXITCODE)"
-
-        # prove the ACL really blocks writes (Oracle m7: a read-only attribute would NOT)
-        $probe = Join-Path $script:RepoRoot 'e2e-probe.txt'
-        $probeBlocked = $false
+        $denySid = 'S-1-1-0'
         try {
-            [System.IO.File]::WriteAllText($probe, 'probe', (New-Object System.Text.UTF8Encoding($false)))
-        }
-        catch {
-            $probeBlocked = $true
-        }
-        Assert-E2E $probeBlocked 'DENY-write ACL blocks a real write to the landing dir (Oracle m7)' "(blocked=$probeBlocked)"
+            $repairTarget = Join-Path $script:RepoRoot 'winget\packages.txt'
+            Remove-Item -LiteralPath $repairTarget -Force -ErrorAction Stop
+            Write-Evidence "removed $repairTarget before the ACL gate so the export has a required repair write"
+            Write-Evidence "deny Everyone:(OI)(CI)(WD,AD,DC) on $script:RepoRoot"
+            & icacls.exe $script:RepoRoot /deny "*$denySid`:(OI)(CI)(WD,AD,DC)" | Out-Null
+            $denyExit = $LASTEXITCODE
+            if ($denyExit -eq 0) { $script:DenyAclApplied = $true }
+            Assert-E2EFatal ($denyExit -eq 0) 'icacls DENY-write applied' "(exit $denyExit)"
 
-        # export against the write-denied landing -> explicit error + non-zero exit
-        $run3Out = Join-Path $runsDir 'run3.out.log'
-        $run3Err = Join-Path $runsDir 'run3.err.log'
-        $t0 = Get-Date
-        $code3 = Invoke-ExportRun -Name run3 -OutLog $run3Out -ErrLog $run3Err
-        $el3 = (Get-Date) - $t0
-        Write-Evidence "run 3 (write-denied landing) exit code: $code3 (elapsed $([int]$el3.TotalMinutes) min $($el3.Seconds) s)"
-        Write-RunLogTail -Path $run3Out
-        Write-RunLogTail -Path $run3Err
-        Assert-E2E ($code3 -ne 0) 'export against write-denied landing exits non-zero' "(got $code3)"
+            # prove the ACL really blocks writes (Oracle m7: a read-only attribute would NOT)
+            $probe = Join-Path $script:RepoRoot 'e2e-probe.txt'
+            $probeBlocked = $false
+            try {
+                [System.IO.File]::WriteAllText($probe, 'probe', (New-Object System.Text.UTF8Encoding($false)))
+            }
+            catch {
+                $probeBlocked = $true
+            }
+            Assert-E2E $probeBlocked 'DENY-write ACL blocks a real write to the landing dir (Oracle m7)' "(blocked=$probeBlocked)"
 
-        # REMOVE the ACL (must be removed before cleanup, and verified)
-        & icacls.exe $script:RepoRoot /remove:d "*S-1-1-0" | Out-Null
-        Assert-E2EFatal ($LASTEXITCODE -eq 0) 'icacls DENY removed' "(exit $LASTEXITCODE)"
-        $restored = $false
-        try {
-            [System.IO.File]::WriteAllText($probe, 'probe', (New-Object System.Text.UTF8Encoding($false)))
-            [System.IO.File]::Delete($probe)
-            $restored = $true
+            # export against the write-denied landing -> explicit error + non-zero exit (NOT timeout)
+            $run3Out = Join-Path $runsDir 'run3.out.log'
+            $run3Err = Join-Path $runsDir 'run3.err.log'
+            $t0 = Get-Date
+            $code3 = Invoke-ExportRun -Name run3 -OutLog $run3Out -ErrLog $run3Err
+            $el3 = (Get-Date) - $t0
+            Write-Evidence "run 3 (write-denied landing) exit code: $code3 timedOut=$($script:LastExportTimedOut) (elapsed $([int]$el3.TotalMinutes) min $($el3.Seconds) s)"
+            Write-RunLogTail -Path $run3Out
+            Write-RunLogTail -Path $run3Err
+            Assert-E2E ($code3 -ne 0 -and -not $script:LastExportTimedOut) 'export against write-denied landing exits non-zero (and not by timeout)' "(got $code3, timedOut=$($script:LastExportTimedOut))"
         }
-        catch {
+        finally {
+            # ALWAYS remove the exact SID deny ACE and verify the dir is writable again.
+            $removedOk = $false
+            try { $removedOk = Remove-E2EDenyAcl -Path $script:RepoRoot -Sid $denySid }
+            catch { Write-Evidence "ACL removal threw: $($_.Exception.Message)"; $removedOk = $false }
+            Assert-E2E $removedOk 'icacls DENY removed (exact SID S-1-1-0)'
+            if ($removedOk) { $script:DenyAclApplied = $false }
             $restored = $false
+            if ($removedOk) {
+                $probe = Join-Path $script:RepoRoot 'e2e-probe.txt'
+                try {
+                    [System.IO.File]::WriteAllText($probe, 'probe', (New-Object System.Text.UTF8Encoding($false)))
+                    [System.IO.File]::Delete($probe)
+                    $restored = $true
+                }
+                catch {
+                    $restored = $false
+                }
+            }
+            Assert-E2E $restored 'landing dir writable again after ACL removal'
         }
-        Assert-E2E $restored 'landing dir writable again after ACL removal'
     }
     else {
         Write-Evidence "SKIP: failure scenario (-SkipFailureScenario)"
     }
-
-    # =====================================================================
-    # wrap-up
-    # =====================================================================
-    $overall = ($script:FailCount -eq 0)
-    Write-Evidence ""
-    Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$script:PassCount fail=$script:FailCount) ====="
-
-    [System.IO.File]::WriteAllText($DoneFile, "EXIT=$(if ($overall) { 0 } else { 1 })`r`n", (New-Object System.Text.UTF8Encoding($false)))
-
+}
+catch {
+    $script:FailCount++
+    $err = $_.Exception.Message
+    Write-Evidence "E2E FATAL: $err"
+    Write-Evidence "E2E FATAL STACK: $($_.ScriptStackTrace)"
+}
+finally {
+    # Cleanup ALWAYS precedes the overall result and DoneFile write.
+    if ($script:DenyAclApplied) {
+        try {
+            $cleaned = Remove-E2EDenyAcl -Path $script:RepoRoot -Sid 'S-1-1-0'
+            Assert-E2E $cleaned 'outer finally: residual DENY ACL removed'
+            if ($cleaned) { $script:DenyAclApplied = $false }
+        }
+        catch {
+            Assert-E2E $false 'outer finally: residual DENY ACL removal threw' "($($_.Exception.Message))"
+        }
+    }
     if (-not $KeepArtifacts) {
-        Write-Evidence "self-cleanup: removing landing dir $LandingRoot"
-        Remove-Item -LiteralPath $LandingRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Evidence "self-cleanup: removing landing dir $script:LandingRoot"
+        try {
+            $null = & icacls.exe $script:LandingRoot /reset /T /C 2>&1
+            Get-ChildItem -LiteralPath $script:LandingRoot -Recurse -Force -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.IsReadOnly } | ForEach-Object { $_.IsReadOnly = $false }
+            Remove-Item -LiteralPath $script:LandingRoot -Recurse -Force -ErrorAction SilentlyContinue
+            Assert-E2E (-not (Test-Path -LiteralPath $script:LandingRoot)) 'landing dir removed in cleanup' "($script:LandingRoot)"
+        }
+        catch {
+            Assert-E2E $false 'landing dir cleanup succeeded' "($($_.Exception.Message))"
+        }
     }
     else {
         Write-Evidence "KeepArtifacts set - landing dir retained: $LandingRoot"
     }
+}
 
-    exit $(if ($overall) { 0 } else { 1 })
+$overall = ($script:FailCount -eq 0)
+$exitCode = 1
+if ($overall) { $exitCode = 0 }
+Write-Evidence ""
+Write-Evidence "===== E2E RESULT: $(if ($overall) { 'PASS' } else { 'FAIL' }) (pass=$script:PassCount fail=$script:FailCount) ====="
+try {
+    Write-E2EDoneFile -Path $DoneFile -ExitCode $exitCode
 }
 catch {
-    $err = $_.Exception.Message
-    Write-Evidence "E2E FATAL: $err"
-    try {
-        [System.IO.File]::WriteAllText($DoneFile, "EXIT=1`r`n", (New-Object System.Text.UTF8Encoding($false)))
-    }
-    catch { }
+    Write-Error "failed to write DoneFile '$DoneFile': $($_.Exception.Message)"
     exit 1
 }
+exit $exitCode

@@ -14,7 +14,7 @@
   Util.ps1 is dot-sourced (not module-imported) so Mock Invoke-WebRequest
   intercepts the real call - same pattern as tests\DotfilesExport.Tests.ps1.
   Start-Sleep is mocked to a no-op so the suite is fast; no network is ever
-  touched; downloads land in a per-run temp root cleaned in AfterAll.
+  touched; downloads land under $TestDrive.
 
   Run:
     powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests\Util.Tests.ps1 -PassThru"
@@ -28,10 +28,6 @@ Describe 'Invoke-OSyncDownload' {
         # production code; the mocks below land in this same scope and
         # intercept its internal Invoke-WebRequest / Start-Sleep calls.
         . (Join-Path $PSScriptRoot '..\src\lib\Util.ps1')
-
-        # One shared temp root per run; every It writes its own file name.
-        $script:UtilRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('osync-util-tests-' + [guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $script:UtilRoot -Force | Out-Null
     }
 
     BeforeEach {
@@ -41,10 +37,6 @@ Describe 'Invoke-OSyncDownload' {
 
         # Retry delays must not slow the suite down: sleep becomes a no-op.
         Mock Start-Sleep { }
-
-        # Warnings are asserted for retry count, so route them through a mock
-        # (the real function writes them on every retried attempt).
-        Mock Write-Warning { }
 
         # Mock the download: fail the first N calls with the proxy tunnel 503
         # observed in production, then "download" by materializing OutFile
@@ -60,47 +52,51 @@ Describe 'Invoke-OSyncDownload' {
         }
     }
 
-    AfterAll {
-        if (Test-Path -LiteralPath $script:UtilRoot) {
-            Remove-Item -LiteralPath $script:UtilRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    It 'succeeds on the 2nd attempt after one transient failure' {
+    It 'succeeds on the 2nd attempt after one transient failure' -Tag Fast {
         $script:FailFirstAttempts = 1
-        $outFile = Join-Path $script:UtilRoot 'retry-once.bin'
+        $outFile = Join-Path $TestDrive 'retry-once\retry-once.bin'
 
-        $result = Invoke-OSyncDownload -Uri 'https://github.com/twpayne/chezmoi/releases/download/v2.72.0/chezmoi_2.72.0_windows_amd64.zip' -OutFile $outFile
+        $w = @()
+        $result = Invoke-OSyncDownload -Uri 'https://github.com/twpayne/chezmoi/releases/download/v2.72.0/chezmoi_2.72.0_windows_amd64.zip' -OutFile $outFile -WarningVariable w -WarningAction SilentlyContinue
 
         $result | Should -BeOfType System.IO.FileInfo
-        (Get-Content -LiteralPath $outFile -Raw) | Should -Be 'downloaded payload'
+        Test-Path -LiteralPath $outFile -PathType Leaf | Should -BeTrue
+        $result.FullName | Should -Be ([System.IO.Path]::GetFullPath($outFile))
         Should -Invoke Invoke-WebRequest -Times 2
-        Should -Invoke Start-Sleep -Times 1
-        Should -Invoke Write-Warning -Times 1
+        Should -Invoke Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 5 }
+        @($w).Count | Should -Be 1
+        ($w -join '') | Should -Match 'attempt 1 of 3'
+        ($w -join '') | Should -Match 'retrying in 5s'
     }
 
-    It 'succeeds on the first attempt (single call, no retries)' {
+    It 'succeeds on the first attempt (single call, no retries)' -Tag Fast {
         $script:FailFirstAttempts = 0
-        $outFile = Join-Path $script:UtilRoot 'first-try.bin'
+        $outFile = Join-Path $TestDrive 'first-try\first-try.bin'
 
-        $result = Invoke-OSyncDownload -Uri 'https://aka.ms/getwinget' -OutFile $outFile
+        $w = @()
+        $result = Invoke-OSyncDownload -Uri 'https://aka.ms/getwinget' -OutFile $outFile -WarningVariable w -WarningAction SilentlyContinue
 
         $result | Should -BeOfType System.IO.FileInfo
-        (Get-Content -LiteralPath $outFile -Raw) | Should -Be 'downloaded payload'
+        Test-Path -LiteralPath $outFile -PathType Leaf | Should -BeTrue
+        $result.FullName | Should -Be ([System.IO.Path]::GetFullPath($outFile))
         Should -Invoke Invoke-WebRequest -Times 1
         Should -Invoke Start-Sleep -Times 0
-        Should -Invoke Write-Warning -Times 0
+        @($w).Count | Should -Be 0
     }
 
-    It 'rethrows the original exception after all 3 attempts fail' {
+    It 'rethrows the original exception after all 3 attempts fail' -Tag Fast {
         $script:FailFirstAttempts = 99
-        $outFile = Join-Path $script:UtilRoot 'always-fail.bin'
+        $outFile = Join-Path $TestDrive 'always-fail\always-fail.bin'
+        $script:DownloadWarnings = @()
 
-        { Invoke-OSyncDownload -Uri 'https://github.com/example/payload.bin' -OutFile $outFile } |
+        { Invoke-OSyncDownload -Uri 'https://github.com/example/payload.bin' -OutFile $outFile -WarningVariable script:DownloadWarnings -WarningAction SilentlyContinue } |
             Should -Throw -ExpectedMessage '*proxy tunnel*503*'
 
         Should -Invoke Invoke-WebRequest -Times 3
-        Should -Invoke Start-Sleep -Times 2
-        Should -Invoke Write-Warning -Times 2
+        Should -Invoke Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 5 }
+        Should -Invoke Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 15 }
+        @($script:DownloadWarnings).Count | Should -Be 2
+        ($script:DownloadWarnings -join '') | Should -Match 'retrying in 5s'
+        ($script:DownloadWarnings -join '') | Should -Match 'retrying in 15s'
     }
 }

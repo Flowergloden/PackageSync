@@ -408,6 +408,90 @@ function Invoke-OSyncChezmoiApply {
     return (Invoke-OSyncChezmoiTextCommand -ChezmoiExe $ChezmoiExe -Arguments $arguments -TimeoutMs $TimeoutMs)
 }
 
+function Get-OSyncDotfilesConflictPlan {
+    <#
+      Pure conflict-safety classification (no IO, no logging): Candidates
+      are per-managed-file records carrying RelativePath, TargetAbsPath,
+      RenderOk, RenderHash, RenderError, Exists, CurrentHash and LastApplied
+      (LastApplied is $null when no baseline exists). Returns SafeTargets,
+      Skipped (relative paths), SkippedDetails, Failed and RenderFailed.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [object[]]$Candidates = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [string[]]$ScriptTargets = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [object[]]$ScriptFailed = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [string[]]$DirTargets = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [object[]]$DirFailed = @()
+    )
+
+    $safeTargets = @()
+    $skipped = @()
+    $skippedDetails = @()
+    $failed = @()
+    $renderFailed = @()
+
+    foreach ($c in $Candidates) {
+        if (-not $c.RenderOk) {
+            $entry = [pscustomobject]@{ target = $c.RelativePath; error = $c.RenderError }
+            $failed += $entry
+            $renderFailed += $entry
+            continue
+        }
+        if ($c.Exists) {
+            $locallyModified = $true
+            if ($null -ne $c.LastApplied -and [string]$c.LastApplied -eq [string]$c.CurrentHash) {
+                $locallyModified = $false
+            }
+            elseif ([string]$c.CurrentHash -eq [string]$c.RenderHash) {
+                $locallyModified = $false
+            }
+            if ($locallyModified) {
+                $skipped += $c.RelativePath
+                $skippedDetails += [pscustomobject]@{
+                    target      = $c.RelativePath
+                    current     = $c.CurrentHash
+                    lastApplied = $c.LastApplied
+                    source      = $c.RenderHash
+                }
+                continue
+            }
+        }
+        $safeTargets += $c.TargetAbsPath
+    }
+
+    foreach ($t in $ScriptTargets) { $safeTargets += $t }
+    foreach ($f in $ScriptFailed) {
+        $failed += [pscustomobject]@{ target = $f.source; error = $f.error }
+    }
+    foreach ($t in $DirTargets) { $safeTargets += $t }
+    foreach ($f in $DirFailed) {
+        $failed += [pscustomobject]@{ target = $f.source; error = $f.error }
+    }
+
+    return [pscustomobject]@{
+        SafeTargets     = @($safeTargets)
+        Skipped         = @($skipped)
+        SkippedDetails  = @($skippedDetails)
+        Failed          = @($failed)
+        RenderFailed    = @($renderFailed)
+    }
+}
+
 # ---- public API -------------------------------------------------------------
 
 function Invoke-OSyncDotfilesApply {
@@ -542,65 +626,42 @@ function Invoke-OSyncDotfilesApply {
     # safe (chezmoi rebuilds it). Broken template (cat fails) -> excluded +
     # recorded in failed (cannot compute the rendered hash, cannot safely
     # apply).
-    $safeTargets = @()
-    $skipped = @()
-    $failed = @()
-    $newHashes = [ordered]@{}
-
+    $candidates = @()
     foreach ($rel in $managedRel) {
         $targetAbs = Join-Path $Destination $rel
         $cat = Get-OSyncChezmoiRenderedHash -ChezmoiExe $chezmoiExe -SourceDir $sourceDir -ConfigFile $configFile -PersistentState $persistentState -Destination $Destination -TargetAbsPath $targetAbs
-        if (-not $cat.Ok) {
-            $failed += [pscustomobject]@{ target = $rel; error = $cat.Error }
-            Write-OSyncLog -Category 'dotfiles' -Level Error -Message "dotfiles: cannot render '$rel' (broken template?) - excluded from this round." -Data @{ target = $rel; error = $cat.Error } -Config $Config | Out-Null
-            continue
-        }
-        $newHashes[$rel] = $cat.Hash
-
-        if (Test-Path -LiteralPath $targetAbs -PathType Leaf) {
+        $exists = $false
+        $currentHash = $null
+        $lastApplied = $null
+        if ($cat.Ok -and (Test-Path -LiteralPath $targetAbs -PathType Leaf)) {
+            $exists = $true
             $currentHash = Get-OSyncFileSha256 -Path $targetAbs
-            $lastApplied = $null
             if ($hasBaseline) {
                 $lastApplied = $state.dotfiles['files'][$rel]
             }
-
-            $locallyModified = $true
-            if ($null -ne $lastApplied -and [string]$lastApplied -eq $currentHash) {
-                # Matches what we last applied -> safe (chezmoi no-ops it).
-                $locallyModified = $false
-            }
-            elseif ($currentHash -eq $cat.Hash) {
-                # Already matches the rendered source -> safe (no-op).
-                $locallyModified = $false
-            }
-
-            if ($locallyModified) {
-                $skipped += $rel
-                Write-OSyncLog -Category 'dotfiles' -Level Warning -Message "dotfiles: '$rel' is locally modified (current != last-applied and != source) - excluded from this round." -Data @{ target = $rel; current = $currentHash; lastApplied = $lastApplied; source = $cat.Hash } -Config $Config | Out-Null
-                continue
-            }
         }
-        # Missing target file -> chezmoi default rebuild (Oracle m4).
-        $safeTargets += $targetAbs
+        $candidates += [pscustomobject]@{
+            RelativePath  = $rel
+            TargetAbsPath = $targetAbs
+            RenderOk      = [bool]$cat.Ok
+            RenderHash    = [string]$cat.Hash
+            RenderError   = [string]$cat.Error
+            Exists        = $exists
+            CurrentHash   = $currentHash
+            LastApplied   = $lastApplied
+        }
     }
 
-    # Scripts (run_*) are ALWAYS in the apply set - their idempotency is
-    # guaranteed by the persistent state bolt DB (run_once runs once ever,
-    # run_onchange only on source change - verified).
-    foreach ($t in $scriptMap.Targets) {
-        $safeTargets += $t
-    }
-    foreach ($f in $scriptMap.Failed) {
-        $failed += [pscustomobject]@{ target = $f.source; error = $f.error }
-    }
+    $conflictPlan = Get-OSyncDotfilesConflictPlan -Candidates $candidates -ScriptTargets $scriptMap.Targets -ScriptFailed $scriptMap.Failed -DirTargets $dirMap.Targets -DirFailed $dirMap.Failed
+    $safeTargets = @($conflictPlan.SafeTargets)
+    $skipped = @($conflictPlan.Skipped)
+    $failed = @($conflictPlan.Failed)
 
-    # Non-file entries (directories) are outside the baseline protection:
-    # applied directly and noted (Oracle m6/m2).
-    foreach ($t in $dirMap.Targets) {
-        $safeTargets += $t
+    foreach ($rf in $conflictPlan.RenderFailed) {
+        Write-OSyncLog -Category 'dotfiles' -Level Error -Message "dotfiles: cannot render '$($rf.target)' (broken template?) - excluded from this round." -Data @{ target = $rf.target; error = $rf.error } -Config $Config | Out-Null
     }
-    foreach ($f in $dirMap.Failed) {
-        $failed += [pscustomobject]@{ target = $f.source; error = $f.error }
+    foreach ($sd in $conflictPlan.SkippedDetails) {
+        Write-OSyncLog -Category 'dotfiles' -Level Warning -Message "dotfiles: '$($sd.target)' is locally modified (current != last-applied and != source) - excluded from this round." -Data @{ target = $sd.target; current = $sd.current; lastApplied = $sd.lastApplied; source = $sd.source } -Config $Config | Out-Null
     }
 
     # --- 4. safe-set empty -> skip the apply call entirely -------------------

@@ -107,9 +107,17 @@ function Get-OSyncInstalledWinget {
 
     $tmpJson = Join-Path $env:TEMP ('osync-winget-export-{0}.json' -f [guid]::NewGuid().ToString('N'))
     try {
-        & $WingetExePath export -o $tmpJson --include-versions --accept-source-agreements 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Get-OSyncInstalledWinget: winget export failed with exit code $LASTEXITCODE."
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $WingetExePath export -o $tmpJson --include-versions --accept-source-agreements 2>&1 | Out-Null
+            $exportExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($exportExitCode -ne 0) {
+            throw "Get-OSyncInstalledWinget: winget export failed with exit code $exportExitCode."
         }
 
         $obj = $null
@@ -316,9 +324,17 @@ function Get-OSyncInstalledBun {
     # 2>&1: merge stderr as well - depending on the host's stream setup a
     # tool may emit its listing on stderr; non-entry lines are skipped by
     # the entry regex below, so the merge is harmless when stderr is empty.
-    $output = @(& $BunExe pm ls -g 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Get-OSyncInstalledBun: 'bun pm ls -g' failed with exit code $LASTEXITCODE."
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $BunExe pm ls -g 2>&1)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        throw "Get-OSyncInstalledBun: 'bun pm ls -g' failed with exit code $exitCode."
     }
     if ($output.Count -eq 0) {
         # Never fail silently: zero output means the invocation itself

@@ -1376,6 +1376,184 @@ function Restore-OSyncNpmStableMetadata {
     return $result
 }
 
+function Get-ONpmBunMergePlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][bool]$BunEnabled,
+        [Parameter(Mandatory = $false)][AllowNull()][object]$BunListPath,
+        [Parameter(Mandatory = $true)][bool]$BunFileExists,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$NpmEntries,
+        [Parameter(Mandatory = $false)][AllowEmptyCollection()][object[]]$BunEntries = @()
+    )
+
+    $mergedEntries = @($NpmEntries)
+    $bunAdded = @()
+    $bunMerged = $false
+    if ($BunEnabled -and -not [string]::IsNullOrWhiteSpace($BunListPath) -and $BunFileExists -and @($BunEntries).Count -gt 0) {
+        $warmNames = @{}
+        foreach ($e in $mergedEntries) { $warmNames[[string]$e.Name.ToLowerInvariant()] = $true }
+        foreach ($be in $BunEntries) {
+            $key = [string]$be.Name.ToLowerInvariant()
+            if (-not $warmNames.ContainsKey($key)) {
+                $warmNames[$key] = $true
+                $mergedEntries += $be
+                $bunAdded += $be
+            }
+        }
+        $bunMerged = $true
+    }
+
+    return [pscustomobject]@{
+        Entries  = @($mergedEntries)
+        Added    = @($bunAdded)
+        Merged   = $bunMerged
+        ListPath = $BunListPath
+    }
+}
+
+function Get-ONpmLocalCandidateGroups {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Discovered
+    )
+
+    $failed = @()
+    $depsCandidates = @()
+    $candidates = @()
+    $logMessages = @()
+    foreach ($e in @($Discovered)) {
+        if (-not [string]::IsNullOrWhiteSpace($e.Error)) {
+            $logMessages += "local package discovery: $($e.Error)"
+            $failed += [pscustomobject]@{
+                Name      = $null
+                Version   = $null
+                SourceDir = $e.Dir
+                Error     = $e.Error
+            }
+        }
+        elseif ($null -ne $e.Deps -and @($e.Deps).Count -gt 0) {
+            if (-not [string]::IsNullOrWhiteSpace($e.Warning)) {
+                $logMessages += "local package discovery: $($e.Warning)"
+            }
+            $depsCandidates += $e
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($e.Warning)) {
+            $logMessages += "local package discovery: $($e.Warning)"
+        }
+        else {
+            $candidates += $e
+        }
+    }
+
+    return [pscustomobject]@{
+        Failed         = @($failed)
+        DepsCandidates = @($depsCandidates)
+        Candidates     = @($candidates)
+        LogMessages    = @($logMessages)
+    }
+}
+
+function Get-ONpmDepsWarmPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Candidates,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$WarmNames
+    )
+
+    $manifestNames = @{}
+    foreach ($key in $WarmNames.Keys) { $manifestNames[[string]$key.ToLowerInvariant()] = $true }
+    $seenDeps = @{}
+    $items = @()
+    $depsIdx = 0
+    foreach ($dc in $Candidates) {
+        foreach ($rawItem in @($dc.Deps)) {
+            $depsIdx++
+            $rawSpec = [string]$rawItem
+            $atIdx = if ($rawSpec.StartsWith('@')) { $rawSpec.LastIndexOf('@') } else { $rawSpec.IndexOf('@') }
+            $action = 'skip'
+            $status = 'skipped-invalid-spec'
+            $logMessage = $null
+            $depName = $rawSpec
+            $warmSpec = $null
+            if ($atIdx -le 0) { }
+            else {
+                $depName = $rawSpec.Substring(0, $atIdx)
+                $depSpec = $rawSpec.Substring($atIdx + 1)
+                $warmSpec = if ([string]::IsNullOrWhiteSpace($depSpec)) { $depName } else { $rawSpec }
+                $key = $depName.ToLowerInvariant()
+                if ($depSpec.Contains(':')) {
+                    $logMessage = "skipping deps spec '$rawSpec' from '$($dc.Dir)' - contains ':' (non-registry-resolvable)."
+                }
+                elseif ($manifestNames.ContainsKey($key)) {
+                    $status = 'skipped-duplicate'
+                    $logMessage = "skipping deps spec '$rawSpec' from '$($dc.Dir)' - '$depName' is already in the manifest warm list."
+                }
+                elseif ($seenDeps.ContainsKey($key)) {
+                    $status = 'skipped-duplicate'
+                    $logMessage = "skipping deps spec '$rawSpec' from '$($dc.Dir)' - '$depName' already seen in another deps dir (first wins)."
+                }
+                else {
+                    $seenDeps[$key] = $true
+                    $action = 'warm'
+                    $status = $null
+                }
+            }
+            $items += [pscustomobject]@{
+                Action     = $action
+                Index      = $depsIdx
+                Name       = $depName
+                Spec       = $rawSpec
+                WarmSpec   = $warmSpec
+                SourceDir  = $dc.Dir
+                Status     = $status
+                LogMessage = $logMessage
+            }
+        }
+    }
+    return @($items)
+}
+
+function Merge-ONpmLocalResults {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][bool]$Enabled,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Dirs,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Published,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Failed,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$DepsOk,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$DepsFailed,
+        [Parameter(Mandatory = $true)][string]$NpmDir
+    )
+
+    $warmedDeps = @($DepsOk | Where-Object { $_.Status -eq 'warmed' })
+    $listPath = $null
+    $content = $null
+    if ($Published.Count -gt 0 -or $warmedDeps.Count -gt 0) {
+        $listPath = Join-Path $NpmDir 'local-packages.txt'
+        $localLines = @('# PakageSync npm local package list (published local package(s) and/or deps-manifest dependency spec(s).')
+        foreach ($lp in $Published) {
+            $localLines += ("{0}@{1}  # local: {2}" -f $lp.Name, $lp.Version, $lp.SourceDir)
+        }
+        foreach ($dw in $warmedDeps) {
+            $localLines += ("{0}  # deps: {1}" -f $dw.Spec, $dw.SourceDir)
+        }
+        $content = ($localLines -join "`r`n")
+    }
+
+    return [pscustomobject]@{
+        ListPath = $listPath
+        Content  = $content
+        Section  = [pscustomobject]@{
+            enabled   = $Enabled
+            dirs      = @($Dirs)
+            published = @($Published)
+            failed    = @($Failed)
+            deps      = @($DepsOk) + @($DepsFailed)
+            listPath  = $listPath
+        }
+    }
+}
+
 function Export-OSyncNpm {
     [CmdletBinding()]
     param(
@@ -1446,14 +1624,9 @@ function Export-OSyncNpm {
     # an empty bun list simply means "no bun-specific extras to warm".
     $bunEnabled = Test-OSyncBunEnabled -Config $Config
     $bunListPath = $null
-    $bunAdded = @()
-    $bunMerged = $false
+    $bunFileExists = $false
+    $bunEntries = @()
     if ($bunEnabled) {
-        # Resolve-OSyncConfigPath takes a MANDATORY path string and throws on
-        # an empty/absent value, so probe the optional 'paths.bunList' key
-        # first via the module's nested-value helper (bun is never a required
-        # config key) - an absent key means "no bun list configured", which
-        # skips the merge, NOT an error.
         $bunListRaw = Get-ONestedValue -Object $Config -Path 'paths.bunList'
         if ([string]::IsNullOrWhiteSpace([string]$bunListRaw)) {
             Write-OSyncLog -Category 'npm' -Level Info -Message "bun merge skipped (config has no 'paths.bunList' key) - nothing extra to warm." -Config $Config | Out-Null
@@ -1464,27 +1637,10 @@ function Export-OSyncNpm {
                 Write-OSyncLog -Category 'npm' -Level Info -Message "bun merge skipped (bun list file missing: '$bunListPath') - nothing extra to warm." -Config $Config | Out-Null
             }
             else {
-                # Same parser as the npm list (name / name@version / @scope/name[@version]).
+                $bunFileExists = $true
                 $bunEntries = @(Read-OSyncNpmList -Path $bunListPath)
                 if ($bunEntries.Count -eq 0) {
                     Write-OSyncLog -Category 'npm' -Level Info -Message "bun list '$bunListPath' is empty (comments only) - nothing extra to warm; bun on B installs from the shared npm registry." -Config $Config | Out-Null
-                }
-                else {
-                    # npm entries first; each bun entry whose NAME (case-insensitive)
-                    # is not already in the set is appended. A name present in BOTH
-                    # lists is warmed exactly once, from the npm side (npm wins).
-                    $warmNames = @{}
-                    foreach ($e in $entries) { $warmNames[[string]$e.Name.ToLowerInvariant()] = $true }
-                    foreach ($be in $bunEntries) {
-                        $key = [string]$be.Name.ToLowerInvariant()
-                        if (-not $warmNames.ContainsKey($key)) {
-                            $warmNames[$key] = $true
-                            $entries += $be
-                            $bunAdded += $be
-                        }
-                    }
-                    $bunMerged = $true
-                    Write-OSyncLog -Category 'npm' -Level Info -Message "bun merge: $($bunEntries.Count) bun entry(ies) parsed, $($bunAdded.Count) bun-only added to the warm list (npm entries first, dedup by name)." -Config $Config | Out-Null
                 }
             }
         }
@@ -1493,12 +1649,16 @@ function Export-OSyncNpm {
         Write-OSyncLog -Category 'npm' -Level Info -Message "bun disabled (no 'pins.bun' section in config) - skipping bun merge." -Config $Config | Out-Null
     }
 
-    # Ensure $warmNames exists for deps-dedup below (bun may not have
-    # been enabled, or may have skipped the merge).
-    if ($null -eq (Get-Variable -Name warmNames -Scope Local -ErrorAction SilentlyContinue)) {
-        $warmNames = @{}
-        foreach ($e in $entries) { $warmNames[[string]$e.Name.ToLowerInvariant()] = $true }
+    $bunPlan = Get-ONpmBunMergePlan -BunEnabled $bunEnabled -BunListPath $bunListPath `
+        -BunFileExists $bunFileExists -NpmEntries $entries -BunEntries $bunEntries
+    $entries = @($bunPlan.Entries)
+    $bunAdded = @($bunPlan.Added)
+    $bunMerged = $bunPlan.Merged
+    if ($bunMerged) {
+        Write-OSyncLog -Category 'npm' -Level Info -Message "bun merge: $($bunEntries.Count) bun entry(ies) parsed, $($bunAdded.Count) bun-only added to the warm list (npm entries first, dedup by name)." -Config $Config | Out-Null
     }
+    $warmNames = @{}
+    foreach ($e in $entries) { $warmNames[[string]$e.Name.ToLowerInvariant()] = $true }
 
     # --- layout ---
     # <staging>\npm\storage is where the one-shot Verdaccio writes tarballs
@@ -1557,36 +1717,13 @@ function Export-OSyncNpm {
         if ($localDirsResolved.Count -gt 0) {
             $localEnabled = $true
             $discovered = Get-ONpmLocalPackageDirs -Dirs $localDirsResolved
-            foreach ($e in $discovered) {
-                if (-not [string]::IsNullOrWhiteSpace($e.Error)) {
-                    # Diagnosability fix: Error entries were previously
-                    # recorded silently into $localFailed with no console
-                    # output - add a Warning-level log so the operator sees
-                    # what went wrong during discovery.
-                    Write-OSyncLog -Category 'npm' -Level Warning -Message "local package discovery: $($e.Error)" -Config $Config | Out-Null
-                    $localFailed += [pscustomobject]@{
-                        Name    = $null
-                        Version = $null
-                        SourceDir = $e.Dir
-                        Error   = $e.Error
-                    }
-                }
-                elseif ($null -ne $e.Deps -and @($e.Deps).Count -gt 0) {
-                    # Deps-manifest entry: package.json with valid
-                    # dependencies but no name/version. Log its Warning
-                    # and collect for the deps warm phase.
-                    if (-not [string]::IsNullOrWhiteSpace($e.Warning)) {
-                        Write-OSyncLog -Category 'npm' -Level Warning -Message "local package discovery: $($e.Warning)" -Config $Config | Out-Null
-                    }
-                    $localDepsCandidates += $e
-                }
-                elseif (-not [string]::IsNullOrWhiteSpace($e.Warning)) {
-                    Write-OSyncLog -Category 'npm' -Level Warning -Message "local package discovery: $($e.Warning)" -Config $Config | Out-Null
-                }
-                else {
-                    $localCandidates += $e
-                }
+            $groups = Get-ONpmLocalCandidateGroups -Discovered $discovered
+            foreach ($msg in $groups.LogMessages) {
+                Write-OSyncLog -Category 'npm' -Level Warning -Message $msg -Config $Config | Out-Null
             }
+            $localFailed = @($groups.Failed)
+            $localDepsCandidates = @($groups.DepsCandidates)
+            $localCandidates = @($groups.Candidates)
             Write-OSyncLog -Category 'npm' -Level Info -Message "local package discovery: $($localCandidates.Count) publishable package(s), $($localDepsCandidates.Count) deps-manifest dir(s) from $($localDirsResolved.Count) configured dir(s)." -Config $Config | Out-Null
         }
     }
@@ -1704,104 +1841,53 @@ function Export-OSyncNpm {
         $localDepsOk = @()
         $localDepsFailed = @()
         if ($localEnabled -and $localDepsCandidates.Count -gt 0) {
-            $depsIdx = 0
-            $depsWarmedNames = @{}
-            foreach ($dc in $localDepsCandidates) {
-                foreach ($rawSpec in @($dc.Deps)) {
-                    $depsIdx++
-                    # Split 'name@spec' into name and spec parts.
-                    # For scoped packages (@scope/name@spec), the @ separating the package
-                    # name from the spec is the LAST @ in the string. For un-scoped
-                    # packages (name@spec), the separator is the FIRST @. The spec
-                    # part may also contain @ (e.g. 'npm:@scope/legacy'), so we
-                    # must choose the correct split point.
-                    $atIdx = if ($rawSpec.StartsWith('@')) { $rawSpec.LastIndexOf('@') } else { $rawSpec.IndexOf('@') }
-                    if ($atIdx -le 0) {
-                        # No '@' found or name is empty - skip malformed entry.
-                        $localDepsFailed += [pscustomobject]@{
-                            Name      = $rawSpec
-                            Spec      = $rawSpec
-                            SourceDir = $dc.Dir
-                            Status    = 'skipped-invalid-spec'
-                        }
-                        continue
+            $depsPlan = @(Get-ONpmDepsWarmPlan -Candidates $localDepsCandidates -WarmNames $warmNames)
+            foreach ($item in $depsPlan) {
+                if (-not [string]::IsNullOrWhiteSpace($item.LogMessage)) {
+                    Write-OSyncLog -Category 'npm' -Level Warning -Message $item.LogMessage -Config $Config | Out-Null
+                }
+                if ($item.Action -eq 'skip') {
+                    $localDepsFailed += [pscustomobject]@{
+                        Name      = $item.Name
+                        Spec      = $item.Spec
+                        SourceDir = $item.SourceDir
+                        Status    = $item.Status
                     }
-                    $depName = $rawSpec.Substring(0, $atIdx)
-                    $depSpec = $rawSpec.Substring($atIdx + 1)  # Version spec (range, tag, or empty)
-                    $warmSpec = if ([string]::IsNullOrWhiteSpace($depSpec)) { $depName } else { $rawSpec }
+                    continue
+                }
 
-                    # Spec validation: reject non-registry-resolvable specs
-                    # containing ':' (file:/link:/workspace:/git+/http(s):/
-                    # npm: alias - none are registry-available for B).
-                    if ($depSpec.Contains(':')) {
-                        Write-OSyncLog -Category 'npm' -Level Warning -Message "skipping deps spec '$rawSpec' from '$($dc.Dir)' - contains ':' (non-registry-resolvable)." -Config $Config | Out-Null
-                        $localDepsFailed += [pscustomobject]@{
-                            Name      = $depName
-                            Spec      = $rawSpec
-                            SourceDir = $dc.Dir
-                            Status    = 'skipped-invalid-spec'
-                        }
-                        continue
-                    }
+                $warmSpec = $item.WarmSpec
+                $depName = $item.Name
+                $rawSpec = $item.Spec
+                $installDir = Join-Path $localWork ("deps-warm-{0}" -f $item.Index)
+                New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
-                    # Dedup LOWERCASED name against manifest entries
-                    # ($warmNames) and already-seen deps names.
-                    $key = $depName.ToLowerInvariant()
-                    if ($warmNames.ContainsKey($key)) {
-                        Write-OSyncLog -Category 'npm' -Level Warning -Message "skipping deps spec '$rawSpec' from '$($dc.Dir)' - '$depName' is already in the manifest warm list." -Config $Config | Out-Null
-                        $localDepsFailed += [pscustomobject]@{
-                            Name      = $depName
-                            Spec      = $rawSpec
-                            SourceDir = $dc.Dir
-                            Status    = 'skipped-duplicate'
-                        }
-                        continue
+                Write-OSyncLog -Category 'npm' -Level Info -Message "warming deps spec $warmSpec through 127.0.0.1:$aPort ..." -Config $Config | Out-Null
+                $result = Invoke-ONpmInstall -NpmExe $npmExe -Spec $warmSpec -Registry $registryUrl `
+                    -Prefix $installDir -CacheDir $cacheDir -Echo $echoOn
+                if ($result.ExitCode -eq 0) {
+                    Write-OSyncLog -Category 'npm' -Level Info -Message "warmed $warmSpec." -Config $Config | Out-Null
+                    $localDepsOk += [pscustomobject]@{
+                        Name      = $depName
+                        Spec      = $rawSpec
+                        SourceDir = $item.SourceDir
+                        Status    = 'warmed'
                     }
-                    if ($depsWarmedNames.ContainsKey($key)) {
-                        Write-OSyncLog -Category 'npm' -Level Warning -Message "skipping deps spec '$rawSpec' from '$($dc.Dir)' - '$depName' already seen in another deps dir (first wins)." -Config $Config | Out-Null
-                        $localDepsFailed += [pscustomobject]@{
-                            Name      = $depName
-                            Spec      = $rawSpec
-                            SourceDir = $dc.Dir
-                            Status    = 'skipped-duplicate'
-                        }
-                        continue
+                }
+                else {
+                    $tail = ((@($result.Output) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 5) -join '; ')
+                    Write-OSyncLog -Category 'npm' -Level Error -Message "failed to warm deps spec $warmSpec (exit $($result.ExitCode)): $tail" -Config $Config | Out-Null
+                    $localDepsFailed += [pscustomobject]@{
+                        Name      = $depName
+                        Spec      = $rawSpec
+                        SourceDir = $item.SourceDir
+                        Status    = 'failed'
                     }
-                    $depsWarmedNames[$key] = $true
-
-                    # Warm the spec exactly like manifest entries.
-                    $installDir = Join-Path $localWork ("deps-warm-{0}" -f $depsIdx)
-                    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-
-                    Write-OSyncLog -Category 'npm' -Level Info -Message "warming deps spec $warmSpec through 127.0.0.1:$aPort ..." -Config $Config | Out-Null
-                    $result = Invoke-ONpmInstall -NpmExe $npmExe -Spec $warmSpec -Registry $registryUrl `
-                        -Prefix $installDir -CacheDir $cacheDir -Echo $echoOn
-                    if ($result.ExitCode -eq 0) {
-                        Write-OSyncLog -Category 'npm' -Level Info -Message "warmed $warmSpec." -Config $Config | Out-Null
-                        $localDepsOk += [pscustomobject]@{
-                            Name      = $depName
-                            Spec      = $rawSpec
-                            SourceDir = $dc.Dir
-                            Status    = 'warmed'
-                        }
-                    }
-                    else {
-                        $tail = ((@($result.Output) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 5) -join '; ')
-                        Write-OSyncLog -Category 'npm' -Level Error -Message "failed to warm deps spec $warmSpec (exit $($result.ExitCode)): $tail" -Config $Config | Out-Null
-                        $localDepsFailed += [pscustomobject]@{
-                            Name      = $depName
-                            Spec      = $rawSpec
-                            SourceDir = $dc.Dir
-                            Status    = 'failed'
-                        }
-                        # Also append to $localFailed for the existing failure
-                        # summary (deps warm failures count toward local failures).
-                        $localFailed += [pscustomobject]@{
-                            Name      = $depName
-                            Version   = $null
-                            SourceDir = $dc.Dir
-                            Error     = "deps warm failed for '$warmSpec' (exit $($result.ExitCode)): $tail"
-                        }
+                    $localFailed += [pscustomobject]@{
+                        Name      = $depName
+                        Version   = $null
+                        SourceDir = $item.SourceDir
+                        Error     = "deps warm failed for '$warmSpec' (exit $($result.ExitCode)): $tail"
                     }
                 }
             }
@@ -1949,19 +2035,12 @@ function Export-OSyncNpm {
     # share the same parser as packages.txt; the deps lines use a different
     # comment marker ('# deps:'). When neither kind produced anything, the
     # file is not created (unchanged pre-local baseline).
-    $localListPath = $null
     $localDepsOkCount = @($localDepsOk | Where-Object { $_.Status -eq 'warmed' }).Count
-    if ($localPublished.Count -gt 0 -or $localDepsOkCount -gt 0) {
-        $localListPath = Join-Path $npmDir 'local-packages.txt'
-        $localLines = @('# PakageSync npm local package list (published local package(s) and/or deps-manifest dependency spec(s).')
-        foreach ($lp in $localPublished) {
-            $localLines += ("{0}@{1}  # local: {2}" -f $lp.Name, $lp.Version, $lp.SourceDir)
-        }
-        # Deps lines: 'name@spec  # deps: <originating dir>'
-        foreach ($dw in @($localDepsOk | Where-Object { $_.Status -eq 'warmed' })) {
-            $localLines += ("{0}  # deps: {1}" -f $dw.Spec, $dw.SourceDir)
-        }
-        [System.IO.File]::WriteAllText($localListPath, ($localLines -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $localResult = Merge-ONpmLocalResults -Enabled $localEnabled -Dirs $localDirsResolved `
+        -Published $localPublished -Failed $localFailed -DepsOk $localDepsOk -DepsFailed $localDepsFailed -NpmDir $npmDir
+    $localListPath = $localResult.ListPath
+    if (-not [string]::IsNullOrWhiteSpace($localResult.Content)) {
+        [System.IO.File]::WriteAllText($localListPath, $localResult.Content, (New-Object System.Text.UTF8Encoding($false)))
         Write-OSyncLog -Category 'npm' -Level Info -Message "local package list delivered to '$localListPath' ($($localPublished.Count) published, $localDepsOkCount deps entries)." -Config $Config | Out-Null
     }
 
@@ -2020,13 +2099,6 @@ function Export-OSyncNpm {
             entriesAdded = $bunAdded.Count
             delivered    = $bunDeliveredPath
         }
-        local             = [pscustomobject]@{
-            enabled   = $localEnabled
-            dirs      = @($localDirsResolved)
-            published = @($localPublished)
-            failed    = @($localFailed)
-            deps      = @($localDepsOk) + @($localDepsFailed)
-            listPath  = $localListPath
-        }
+        local             = $localResult.Section
     }
 }

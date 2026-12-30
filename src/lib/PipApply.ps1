@@ -44,7 +44,8 @@
 
   Helpers (all auto-exported by the OfflineSync module's *-OSync* rule):
     Get-OSyncMachinePath, Resolve-OSyncApplyPython, Get-OSyncPipApplyArgs,
-    Invoke-OSyncPipInstall, Invoke-OSyncPipList, ConvertFrom-OSyncPipListOutput
+    Invoke-OSyncPipInstall, Invoke-OSyncPipList, ConvertFrom-OSyncPipListOutput,
+    Get-OSyncPipApplyStep
 #>
 
 function Get-OSyncMachinePath {
@@ -224,6 +225,63 @@ function ConvertFrom-OSyncPipListOutput {
     return @($parsed)
 }
 
+function Get-OSyncPipApplyStep {
+    <#
+      Pure decision for the install/list -> state/error mapping: given the
+      install result (and, after a successful install, the pip list result),
+      returns Action ('FailInstall', 'RunList', 'FailList', 'RecordState'),
+      Snapshot, Output, ExitCode and ErrorMessage. Performs no IO; callers
+      only update state on Action = 'RecordState'.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$InstallResult,
+        [Parameter(Mandatory = $false)]$ListResult = $null
+    )
+
+    if ($InstallResult.ExitCode -ne 0) {
+        $exitCode = [int]$InstallResult.ExitCode
+        $output = [string]$InstallResult.Output
+        return [pscustomobject]@{
+            Action       = 'FailInstall'
+            ExitCode     = $exitCode
+            Output       = $output
+            Snapshot     = @()
+            ErrorMessage = "Invoke-OSyncPipApply: pip install failed with exit code $exitCode; state NOT updated. Output: $output"
+        }
+    }
+
+    if ($null -eq $ListResult) {
+        return [pscustomobject]@{
+            Action       = 'RunList'
+            ExitCode     = 0
+            Output       = [string]$InstallResult.Output
+            Snapshot     = @()
+            ErrorMessage = ''
+        }
+    }
+
+    if ($ListResult.ExitCode -ne 0) {
+        $exitCode = [int]$ListResult.ExitCode
+        return [pscustomobject]@{
+            Action       = 'FailList'
+            ExitCode     = $exitCode
+            Output       = [string]$ListResult.Output
+            Snapshot     = @()
+            ErrorMessage = "Invoke-OSyncPipApply: 'pip list --format=json' failed with exit code $exitCode; state NOT updated."
+        }
+    }
+
+    $snapshot = @(ConvertFrom-OSyncPipListOutput -Output ([string]$ListResult.Output))
+    return [pscustomobject]@{
+        Action       = 'RecordState'
+        ExitCode     = 0
+        Output       = [string]$InstallResult.Output
+        Snapshot     = $snapshot
+        ErrorMessage = ''
+    }
+}
+
 function Invoke-OSyncPipApply {
     [CmdletBinding()]
     param(
@@ -266,20 +324,22 @@ function Invoke-OSyncPipApply {
     Write-OSyncLog -Category 'pip' -Level Info -Message "pip install args: $($installArgs -join ' ')" -Config $Config | Out-Null
     $result = Invoke-OSyncPipInstall -PythonPath $python -Arguments $installArgs
 
-    if ($result.ExitCode -ne 0) {
-        Write-OSyncLog -Category 'pip' -Level Error -Message "pip install failed (exit $($result.ExitCode)); state NOT updated." -Data @{ output = [string]$result.Output } -Config $Config | Out-Null
-        throw "Invoke-OSyncPipApply: pip install failed with exit code $($result.ExitCode); state NOT updated. Output: $([string]$result.Output)"
+    $step = Get-OSyncPipApplyStep -InstallResult $result
+    if ($step.Action -eq 'FailInstall') {
+        Write-OSyncLog -Category 'pip' -Level Error -Message "pip install failed (exit $($step.ExitCode)); state NOT updated." -Data @{ output = $step.Output } -Config $Config | Out-Null
+        throw $step.ErrorMessage
     }
-    Write-OSyncLog -Category 'pip' -Level Info -Message "pip install succeeded (exit 0)." -Data @{ output = [string]$result.Output } -Config $Config | Out-Null
+    Write-OSyncLog -Category 'pip' -Level Info -Message "pip install succeeded (exit 0)." -Data @{ output = $step.Output } -Config $Config | Out-Null
 
     # --- 3. post-install snapshot: pip list --format=json -> state.pip ---
     $listResult = Invoke-OSyncPipList -PythonPath $python
-    if ($listResult.ExitCode -ne 0) {
-        Write-OSyncLog -Category 'pip' -Level Error -Message "pip list snapshot failed (exit $($listResult.ExitCode)); state NOT updated." -Data @{ output = [string]$listResult.Output } -Config $Config | Out-Null
-        throw "Invoke-OSyncPipApply: 'pip list --format=json' failed with exit code $($listResult.ExitCode); state NOT updated."
+    $step = Get-OSyncPipApplyStep -InstallResult $result -ListResult $listResult
+    if ($step.Action -eq 'FailList') {
+        Write-OSyncLog -Category 'pip' -Level Error -Message "pip list snapshot failed (exit $($step.ExitCode)); state NOT updated." -Data @{ output = $step.Output } -Config $Config | Out-Null
+        throw $step.ErrorMessage
     }
 
-    $snapshot = ConvertFrom-OSyncPipListOutput -Output ([string]$listResult.Output)
+    $snapshot = $step.Snapshot
     foreach ($pkg in $snapshot) {
         $null = Add-OSyncStateRecord -Category 'pip' -Name $pkg.name -Version $pkg.version -Sha256 '' -Config $Config
     }

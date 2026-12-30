@@ -1,9 +1,9 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   RepoContract.Tests.ps1 - Pester 5 tests for src\lib\RepoContract.ps1.
 
-  Exercises the repository trust root end-to-end on temporary directory
-  trees: files.json generation (streaming SHA256, forward-slash keys,
+  Exercises the repository trust root end-to-end on TestDrive temporary
+  directory trees: files.json generation (streaming SHA256, forward-slash keys,
   files.json exclusion), index.json publishing (only existing categories,
   ISO8601-basic exportedAtUtc), and strict integrity validation in the
   mandated order (index -> per-category files.json hash -> per-file hash).
@@ -23,8 +23,8 @@ BeforeAll {
     # RepoContract.ps1 and its Util.ps1 dependency) and exports *-OSync*.
     Import-Module (Join-Path $PSScriptRoot '..\src\OfflineSync.psd1') -Force
 
-    # One shared temp root per run; every test builds its own subtree.
-    $script:rcRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('osync-rc-tests-' + [guid]::NewGuid().ToString('N'))
+    # One shared TestDrive root per run; every test builds its own subtree.
+    $script:rcRoot = Join-Path $TestDrive 'rc-root'
     New-Item -ItemType Directory -Path $script:rcRoot -Force | Out-Null
 
     # --- helpers (Pester 5 runs It blocks in child scopes of BeforeAll,
@@ -80,15 +80,9 @@ BeforeAll {
     }
 }
 
-AfterAll {
-    if (Test-Path -LiteralPath $script:rcRoot) {
-        Remove-Item -LiteralPath $script:rcRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
 Describe 'New-OSyncFilesManifest' {
 
-    It 'writes files.json with forward-slash keys, sha256+bytes, excluding files.json itself' {
+    It 'writes files.json with forward-slash keys, sha256+bytes, excluding files.json itself' -Tag Fast {
         $dir = New-RcTestDir
         New-RcCategoryTree -Root $dir -Category 'x' -Files @{
             'a.txt'          = 'hello'
@@ -114,7 +108,7 @@ Describe 'New-OSyncFilesManifest' {
         $m.'with space.cfg'.bytes | Should -Be 5
     }
 
-    It 'is deterministic across runs' {
+    It 'is deterministic across runs' -Tag Fast {
         $dir = New-RcTestDir
         New-RcCategoryTree -Root $dir -Category 'x' -Files @{ 'f.bin' = 'payload' } | Out-Null
         $catDir = Join-Path $dir 'x'
@@ -125,7 +119,7 @@ Describe 'New-OSyncFilesManifest' {
         $second.Hash | Should -Be $first.Hash
     }
 
-    It 'writes an empty manifest object for an empty directory' {
+    It 'writes an empty manifest object for an empty directory' -Tag Fast {
         $dir = New-RcTestDir
         $catDir = Join-Path $dir 'emptycat'
         New-Item -ItemType Directory -Path $catDir -Force | Out-Null
@@ -134,7 +128,7 @@ Describe 'New-OSyncFilesManifest' {
         @($m.PSObject.Properties).Count | Should -Be 0
     }
 
-    It 'throws when the directory does not exist' {
+    It 'throws when the directory does not exist' -Tag Fast {
         { New-OSyncFilesManifest -Dir (Join-Path $script:rcRoot 'does-not-exist') } |
             Should -Throw -ExpectedMessage '*directory not found*'
     }
@@ -142,7 +136,7 @@ Describe 'New-OSyncFilesManifest' {
 
 Describe 'Publish-OSyncIndex' {
 
-    It 'indexes only categories that exist, with files path, sha256 and count' {
+    It 'indexes only categories that exist, with files path, sha256 and count' -Tag Fast {
         $staging = New-RcTestDir
         New-RcCategoryTree -Root $staging -Category 'winget' -Files @{ 'a.exe' = 'A'; 'b.exe' = 'B' } | Out-Null
         New-RcCategoryTree -Root $staging -Category 'pip' -Files @{ 'x.whl' = 'X' } | Out-Null
@@ -174,14 +168,14 @@ Describe 'Publish-OSyncIndex' {
         [int]$idx.categories.dotfiles.count | Should -Be 0
     }
 
-    It 'throws when a category dir exists without files.json and names the category' {
+    It 'throws when a category dir exists without files.json and names the category' -Tag Fast {
         $staging = New-RcTestDir
         New-RcCategoryTree -Root $staging -Category 'winget' -Files @{ 'a.exe' = 'A' } | Out-Null
         { Publish-OSyncIndex -StagingDir $staging } |
             Should -Throw -ExpectedMessage '*winget*'
     }
 
-    It 'throws when the staging directory does not exist' {
+    It 'throws when the staging directory does not exist' -Tag Fast {
         { Publish-OSyncIndex -StagingDir (Join-Path $script:rcRoot 'no-staging') } |
             Should -Throw -ExpectedMessage '*staging directory not found*'
     }
@@ -189,7 +183,7 @@ Describe 'Publish-OSyncIndex' {
 
 Describe 'Test-OSyncRepoIntegrity' {
 
-    It 'happy path: complete repository reports overall OK with every category OK' {
+    It 'happy path: complete repository reports overall OK with every category OK' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         $r = Test-OSyncRepoIntegrity -RepoRoot $repo
         $r.Overall | Should -Be 'OK'
@@ -203,7 +197,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.winget.Count | Should -Be 3
     }
 
-    It 'a flipped byte makes the owning category Incomplete and names the corrupt file' {
+    It 'a flipped byte makes the owning category Incomplete and names the corrupt file' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         $target = Join-Path $repo 'winget\installer.exe'
         $bytes = [System.IO.File]::ReadAllBytes($target)
@@ -218,7 +212,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.pip.Status | Should -Be 'OK'
     }
 
-    It 'a deleted payload file is reported as missing, not corrupt' {
+    It 'a deleted payload file is reported as missing, not corrupt' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         Remove-Item -LiteralPath (Join-Path $repo 'winget\sub\manifest.yaml') -Force
 
@@ -230,7 +224,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.pip.Status | Should -Be 'OK'
     }
 
-    It 'a deleted files.json makes that category Missing while others stay OK' {
+    It 'a deleted files.json makes that category Missing while others stay OK' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         Remove-Item -LiteralPath (Join-Path $repo 'winget\files.json') -Force
 
@@ -241,7 +235,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.pip.Status | Should -Be 'OK'
     }
 
-    It 'a truncated index.json invalidates the whole repository and trusts nothing' {
+    It 'a truncated index.json invalidates the whole repository and trusts nothing' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         $indexPath = Join-Path $repo 'index.json'
         $bytes = [System.IO.File]::ReadAllBytes($indexPath)
@@ -254,7 +248,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.Count | Should -Be 0
     }
 
-    It 'a missing index.json makes the repository Invalid' {
+    It 'a missing index.json makes the repository Invalid' -Tag Fast {
         $repo = New-RcTestDir
         New-RcCategoryTree -Root $repo -Category 'winget' -Files @{ 'a.exe' = 'A' } | Out-Null
         $r = Test-OSyncRepoIntegrity -RepoRoot $repo
@@ -263,7 +257,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.Count | Should -Be 0
     }
 
-    It 'a non-object index.json makes the repository Invalid' {
+    It 'a non-object index.json makes the repository Invalid' -Tag Fast {
         $repo = New-RcTestDir
         [System.IO.File]::WriteAllText((Join-Path $repo 'index.json'), '[1,2,3]')
         $r = Test-OSyncRepoIntegrity -RepoRoot $repo
@@ -271,7 +265,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.IndexError | Should -Match 'not a JSON object'
     }
 
-    It 'a tampered index sha256 for files.json marks that category Missing' {
+    It 'a tampered index sha256 for files.json marks that category Missing' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         $indexPath = Join-Path $repo 'index.json'
         $idx = Read-RcJsonFile -Path $indexPath
@@ -285,7 +279,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.pip.Status | Should -Be 'OK'
     }
 
-    It 'parses and verifies a files.json larger than 2 MB (MaxJsonLength lifted)' {
+    It 'parses and verifies a files.json larger than 2 MB (MaxJsonLength lifted)' -Tag Fast {
         # PS 5.1's ConvertFrom-Json caps out at ~2 MB (JavaScriptSerializer
         # default MaxJsonLength). The module's reader must lift that cap, or
         # this category would come back 'Missing' instead of 'Incomplete'.
@@ -326,7 +320,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.big.CorruptFiles.Count | Should -Be 0
     }
 
-    It 'manifest-only uses precomputed hashes without inspecting payload files' {
+    It 'manifest-only uses precomputed hashes without inspecting payload files' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         Remove-Item -LiteralPath (Join-Path $repo 'winget\installer.exe') -Force
         [System.IO.File]::WriteAllText((Join-Path $repo 'pip\six-1.17.0.whl'), 'corrupt')
@@ -340,7 +334,7 @@ Describe 'Test-OSyncRepoIntegrity' {
         $r.Categories.pip.CorruptFiles.Count | Should -Be 0
     }
 
-    It 'writes stage timings and per-category progress when Config is supplied' {
+    It 'writes structured JSONL timings and per-category fields when Config is supplied' -Tag Fast {
         $repo = New-RcFullRepo -Root (New-RcTestDir)
         $cfg = [pscustomobject]@{ role = 'B'; stateDir = (Join-Path $repo 'state') }
 
@@ -348,12 +342,54 @@ Describe 'Test-OSyncRepoIntegrity' {
 
         $r.Overall | Should -Be 'OK'
         $logDir = Join-Path $cfg.stateDir 'run\logs'
-        $log = Get-ChildItem -LiteralPath $logDir -Filter 'osync-*.log' | Select-Object -First 1
-        $text = [System.IO.File]::ReadAllText($log.FullName)
-        $text | Should -Match 'repository integrity check starting'
-        $text | Should -Match 'category integrity check starting \(category=''winget''\)'
-        $text | Should -Match 'category manifest validated \(category=''winget'', files=3, elapsed=\d+(\.\d+)?s\)'
-        $text | Should -Match 'category integrity check completed \(category=''winget'', status=OK, files=3, missing=0, corrupt=0, elapsed=\d+(\.\d+)?s\)'
-        $text | Should -Match 'repository integrity check completed \(overall=OK, categories=2, elapsed=\d+(\.\d+)?s\)'
+        $jsonlFiles = @(Get-ChildItem -LiteralPath $logDir -Filter 'osync-*.jsonl')
+        $jsonlFiles.Count | Should -BeGreaterThan 0
+        $events = @($jsonlFiles | ForEach-Object { [System.IO.File]::ReadAllLines($_.FullName) } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { $_ | ConvertFrom-Json })
+        $events.Count | Should -BeGreaterThan 0
+        @($events | Where-Object { $_.category -ne 'apply' }).Count | Should -Be 0
+
+        $repoFull = [System.IO.Path]::GetFullPath($repo)
+        $startEv = @($events | Where-Object {
+            $null -ne $_.data -and $null -ne $_.data.PSObject.Properties['repoRoot'] -and $_.data.repoRoot -eq $repoFull
+        })
+        $startEv.Count | Should -Be 1
+
+        $catStart = @($events | Where-Object {
+            $null -ne $_.data -and $_.data.category -eq 'winget' -and
+            ($_.data.PSObject.Properties.Name -join ',') -eq 'category'
+        })
+        $catStart.Count | Should -Be 1
+
+        $manifestEv = @($events | Where-Object {
+            $null -ne $_.data -and $_.data.category -eq 'winget' -and
+            $null -ne $_.data.PSObject.Properties['manifestOnly']
+        })
+        $manifestEv.Count | Should -Be 1
+        $manifestEv[0].data.files | Should -Be 3
+        $manifestEv[0].data.manifestOnly | Should -BeFalse
+        ($manifestEv[0].data.elapsedSeconds -ge 0) | Should -BeTrue
+
+        $catDone = @($events | Where-Object {
+            $null -ne $_.data -and $_.data.category -eq 'winget' -and
+            $null -ne $_.data.PSObject.Properties['status']
+        })
+        $catDone.Count | Should -Be 1
+        $catDone[0].data.status | Should -Be 'OK'
+        $catDone[0].data.files | Should -Be 3
+        $catDone[0].data.missing | Should -Be 0
+        $catDone[0].data.corrupt | Should -Be 0
+        ($catDone[0].data.elapsedSeconds -ge 0) | Should -BeTrue
+
+        $doneEv = @($events | Where-Object { $null -ne $_.data -and $null -ne $_.data.PSObject.Properties['overall'] })
+        $doneEv.Count | Should -Be 1
+        $doneEv[0].data.overall | Should -Be 'OK'
+        $doneEv[0].data.categories | Should -Be 2
+        ($doneEv[0].data.elapsedSeconds -ge 0) | Should -BeTrue
+
+        # elapsedSeconds is a numeric JSON value, immune to locale decimal separators.
+        ($catDone[0].data.elapsedSeconds -is [string]) | Should -BeFalse
+        ($doneEv[0].data.elapsedSeconds -is [string]) | Should -BeFalse
     }
 }

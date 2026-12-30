@@ -5,20 +5,21 @@
     apply via chezmoi (USER context, conflict-safe).
 
 .DESCRIPTION
-    The chezmoi process boundary is MOCKED (Invoke-OSyncChezmoiTextCommand /
-    Invoke-OSyncChezmoiApply / Get-OSyncChezmoiRenderedHash / Start-Process) -
-    unit tests never run the real chezmoi.exe; the real binary is exercised
-    in the QA evidence run. State.ps1 and the file hashing are REAL, running
-    under $TestDrive only - the real state dir is never touched.
+    All tests are in-process and tagged Fast; no real chezmoi.exe is ever run.
+    Apply orchestration tests install the 3 chezmoi boundary mocks
+    (Invoke-OSyncChezmoiTextCommand / Invoke-OSyncChezmoiApply /
+    Get-OSyncChezmoiRenderedHash) only in their own Contexts; helper tests
+    mock only Invoke-OSyncChezmoiTextCommand (or nothing), and the pure
+    conflict-plan matrix runs with 0 mocks. Process plumbing mocks
+    Start-Process and redirects TMP/TEMP to $TestDrive. State.ps1 and file
+    hashing are REAL, running under $TestDrive only ($HOME is never used).
 
     Two top-level Describes:
-      - 'DotfilesApply'            : Invoke-OSyncDotfilesApply integration
-                                     (mocked chezmoi boundary) + the managed /
-                                     source-entry helpers.
+      - 'DotfilesApply'            : Invoke-OSyncDotfilesApply orchestration
+                                     (mocked chezmoi boundary), pure conflict
+                                     matrix and managed/source-entry helpers.
       - 'DotfilesApply - plumbing' : the raw process helpers (byte-exact cat
                                      redirect, apply arg assembly, quoting).
-                                     Kept separate so the integration
-                                     BeforeEach mocks cannot intercept them.
 
     Run:
       powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests\DotfilesApply.Tests.ps1 -PassThru"
@@ -28,8 +29,8 @@
     Pester 5 runs BeforeAll/It in their own script scopes: the lib files are
     dot-sourced and helper functions are defined INSIDE BeforeAll; data shared
     with the It blocks uses $script: scope (same pattern as the other test
-    files in this plan). Mocks are (re)established in BeforeEach so every It
-    gets a fresh invocation history.
+    files in this plan). Context BeforeEach blocks install fresh mocks only
+    for the boundary commands their tests actually invoke.
 #>
 
 Describe 'DotfilesApply' {
@@ -106,16 +107,19 @@ Describe 'DotfilesApply' {
 
         function Get-OTestRenderedHash {
             # The hash the rendered-hash mock returns for a target rel path:
-            # sha256 of the UTF-8 (no BOM) string "rendered:<rel>".
+            # sha256 of the UTF-8 (no BOM) string "rendered:<rel>", computed
+            # in memory and formatted as lowercase hex (no temp files).
             param([string]$Rel)
-            $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('osync-test-rh-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes("rendered:$Rel")
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $hashBytes = $null
             try {
-                [System.IO.File]::WriteAllText($tmp, "rendered:$Rel", (New-Object System.Text.UTF8Encoding($false)))
-                return (Get-OSyncFileSha256 -Path $tmp)
+                $hashBytes = $sha.ComputeHash($bytes)
             }
             finally {
-                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                $sha.Dispose()
             }
+            return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant())
         }
 
         function Invoke-OTestThrowing {
@@ -124,6 +128,78 @@ Describe 'DotfilesApply' {
             try { & $ScriptBlock }
             catch { $caught = $_ }
             return $caught
+        }
+
+        function New-OTestConflictCandidate {
+            param(
+                [string]$Rel,
+                [bool]$RenderOk = $true,
+                [string]$RenderHash = 'src-hash',
+                [string]$RenderError = '',
+                [bool]$Exists = $false,
+                $CurrentHash = $null,
+                $LastApplied = $null
+            )
+            return [pscustomobject]@{
+                RelativePath  = $Rel
+                TargetAbsPath = (Join-Path 'D:\dest' $Rel)
+                RenderOk      = $RenderOk
+                RenderHash    = $RenderHash
+                RenderError   = $RenderError
+                Exists        = $Exists
+                CurrentHash   = $CurrentHash
+                LastApplied   = $LastApplied
+            }
+        }
+
+        function Install-OTestChezmoiApplyMocks {
+            # chezmoi text commands (managed / target-path) - mocked.
+            Mock Invoke-OSyncChezmoiTextCommand {
+                param($ChezmoiExe, $Arguments, $TimeoutMs)
+                if ($Arguments -contains 'managed') {
+                    return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Stdout = $script:ManagedOutput; Stderr = '' }
+                }
+                if ($Arguments -contains 'target-path') {
+                    $idx = [Array]::IndexOf($Arguments, 'target-path')
+                    $src = $Arguments[$idx + 1]
+                    $rel = $src.Substring($script:SourceDir.Length).TrimStart('\')
+                    # chezmoi maps the LAST path segment: dot_ -> ., run_once_/run_onchange_/
+                    # run_before_/run_after_ -> '', plain run_ -> '' (verified
+                    # v2.72.0, incl. .chezmoiscripts\run_* -> .chezmoiscripts\<name>).
+                    $leaf = Split-Path -Leaf $rel
+                    $mappedLeaf = $leaf -replace '^dot_', '.' -replace '^run_(once|onchange|before|after)_', '' -replace '^run_', ''
+                    $parent = Split-Path -Parent $rel
+                    $mappedRel = if ([string]::IsNullOrWhiteSpace($parent)) { $mappedLeaf } else { Join-Path $parent $mappedLeaf }
+                    $target = Join-Path $script:DestDir $mappedRel
+                    return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Stdout = $target; Stderr = '' }
+                }
+                throw "unexpected chezmoi text command: $($Arguments -join ' ')"
+            }
+
+            # Records the target set and materializes files so post-apply
+            # hashing hashes real files; existing targets are left untouched.
+            Mock Invoke-OSyncChezmoiApply {
+                param($ChezmoiExe, $SourceDir, $ConfigFile, $PersistentState, $Destination, $Targets, $WhatIf, $TimeoutMs)
+                $script:ApplyCalls += , @($Targets)
+                $script:ApplyWhatIf = [bool]$WhatIf
+                foreach ($t in @($Targets)) {
+                    if (Test-Path -LiteralPath $t -PathType Container) { continue }
+                    if (-not (Test-Path -LiteralPath $t -PathType Leaf)) {
+                        $parent = Split-Path -Parent $t
+                        if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+                            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                        }
+                        [System.IO.File]::WriteAllText($t, "applied:$([System.IO.Path]::GetFileName($t))", (New-Object System.Text.UTF8Encoding($false)))
+                    }
+                }
+                return [pscustomobject]@{ ExitCode = $script:ApplyExitCode; TimedOut = $script:ApplyTimedOut; Stdout = ''; Stderr = '' }
+            }
+
+            Mock Get-OSyncChezmoiRenderedHash {
+                param($ChezmoiExe, $SourceDir, $ConfigFile, $PersistentState, $Destination, $TargetAbsPath)
+                $rel = $TargetAbsPath.Substring($Destination.Length).TrimStart('\')
+                return [pscustomobject]@{ Ok = $true; Hash = (Get-OTestRenderedHash -Rel $rel); Error = '' }
+            }
         }
     }
 
@@ -138,61 +214,12 @@ Describe 'DotfilesApply' {
         $script:ApplyExitCode = 0
         $script:ApplyTimedOut = $false
         $script:ManagedOutput = ".plain.txt`n.confdir/settings.txt`n"
-
-        # chezmoi text commands (managed / target-path) - mocked.
-        Mock Invoke-OSyncChezmoiTextCommand {
-            param($ChezmoiExe, $Arguments, $TimeoutMs)
-            if ($Arguments -contains 'managed') {
-                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Stdout = $script:ManagedOutput; Stderr = '' }
-            }
-            if ($Arguments -contains 'target-path') {
-                $idx = [Array]::IndexOf($Arguments, 'target-path')
-                $src = $Arguments[$idx + 1]
-                $rel = $src.Substring($script:SourceDir.Length).TrimStart('\')
-                # chezmoi maps the LAST path segment: dot_ -> ., run_once_/run_onchange_/
-                # run_before_/run_after_ -> '', plain run_ -> '' (verified
-                # v2.72.0, incl. .chezmoiscripts\run_* -> .chezmoiscripts\<name>).
-                $leaf = Split-Path -Leaf $rel
-                $mappedLeaf = $leaf -replace '^dot_', '.' -replace '^run_(once|onchange|before|after)_', '' -replace '^run_', ''
-                $parent = Split-Path -Parent $rel
-                $mappedRel = if ([string]::IsNullOrWhiteSpace($parent)) { $mappedLeaf } else { Join-Path $parent $mappedLeaf }
-                $target = Join-Path $script:DestDir $mappedRel
-                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Stdout = $target; Stderr = '' }
-            }
-            throw "unexpected chezmoi text command: $($Arguments -join ' ')"
-        }
-
-        # The apply call - mocked. Records the target set it was given and
-        # MATERIALIZES the targets as files (simulating what chezmoi does),
-        # so the post-apply hash recording has real files to hash. Existing
-        # files/dirs are left untouched (a no-op apply must not rewrite).
-        Mock Invoke-OSyncChezmoiApply {
-            param($ChezmoiExe, $SourceDir, $ConfigFile, $PersistentState, $Destination, $Targets, $WhatIf, $TimeoutMs)
-            $script:ApplyCalls += , @($Targets)
-            $script:ApplyWhatIf = [bool]$WhatIf
-            foreach ($t in @($Targets)) {
-                if (Test-Path -LiteralPath $t -PathType Container) { continue }
-                if (-not (Test-Path -LiteralPath $t -PathType Leaf)) {
-                    $parent = Split-Path -Parent $t
-                    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-                        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-                    }
-                    [System.IO.File]::WriteAllText($t, "applied:$([System.IO.Path]::GetFileName($t))", (New-Object System.Text.UTF8Encoding($false)))
-                }
-            }
-            return [pscustomobject]@{ ExitCode = $script:ApplyExitCode; TimedOut = $script:ApplyTimedOut; Stdout = ''; Stderr = '' }
-        }
-
-        # Rendered source hash: sha256 of "rendered:<rel>" (UTF-8 no BOM).
-        Mock Get-OSyncChezmoiRenderedHash {
-            param($ChezmoiExe, $SourceDir, $ConfigFile, $PersistentState, $Destination, $TargetAbsPath)
-            $rel = $TargetAbsPath.Substring($Destination.Length).TrimStart('\')
-            return [pscustomobject]@{ Ok = $true; Hash = (Get-OTestRenderedHash -Rel $rel); Error = '' }
-        }
     }
 
     Context 'Invoke-OSyncDotfilesApply - source hash gate' {
-        It 'skips the whole round when lastSourceHash matches (no apply call)' {
+        It 'skips the whole round when lastSourceHash matches (no apply call)' -Tag 'Fast' {
+            Mock Invoke-OSyncChezmoiTextCommand { throw 'chezmoi must not run when the source hash is unchanged' }
+            Mock Invoke-OSyncChezmoiApply { $script:ApplyCalls += 1 }
             Set-OTestState -Files @{} -LastSourceHash $script:SourceHash
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
             $report.status | Should -Be 'skipped'
@@ -200,7 +227,7 @@ Describe 'DotfilesApply' {
             $script:ApplyCalls.Count | Should -Be 0
         }
 
-        It 'throws when chezmoi.exe is missing from the work copy' {
+        It 'throws when chezmoi.exe is missing from the work copy' -Tag 'Fast' {
             $bad = Join-Path $TestDrive 'work-noexe'
             New-Item -ItemType Directory -Path (Join-Path $bad 'dotfiles\source') -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $bad 'dotfiles\source\dot_plain.txt') -Value 'x' -Encoding UTF8
@@ -210,7 +237,7 @@ Describe 'DotfilesApply' {
             $err.Exception.Message | Should -BeLike '*chezmoi.exe*'
         }
 
-        It 'throws when dotfiles files.json is missing' {
+        It 'throws when dotfiles files.json is missing' -Tag 'Fast' {
             $bad = Join-Path $TestDrive 'work-nofilesjson'
             New-Item -ItemType Directory -Path (Join-Path $bad 'dotfiles\source') -Force | Out-Null
             Set-Content -LiteralPath (Join-Path $bad 'dotfiles\source\dot_plain.txt') -Value 'x' -Encoding UTF8
@@ -223,7 +250,9 @@ Describe 'DotfilesApply' {
     }
 
     Context 'Invoke-OSyncDotfilesApply - happy path' {
-        It 'applies all managed files plus scripts and dirs, then records state' {
+        BeforeEach { Install-OTestChezmoiApplyMocks }
+
+        It 'applies all managed files plus scripts and dirs, then records state' -Tag 'Fast' {
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
             $report.status | Should -Be 'ok'
             $report.skipped.Count | Should -Be 0
@@ -246,7 +275,7 @@ Describe 'DotfilesApply' {
             $state.dotfiles.skipped.Count | Should -Be 0
         }
 
-        It 'includes .chezmoiscripts\run_* scripts in the apply set and excludes the dir itself' {
+        It 'includes .chezmoiscripts\run_* scripts in the apply set and excludes the dir itself' -Tag 'Fast' {
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
             $report.status | Should -Be 'ok'
             $targets = $script:ApplyCalls[0]
@@ -258,7 +287,7 @@ Describe 'DotfilesApply' {
             $targets | Should -Not -Contain (Join-Path $script:DestDir '.chezmoiscripts')
         }
 
-        It 'records the POST-APPLY raw file hash, not the rendered value' {
+        It 'records the POST-APPLY raw file hash, not the rendered value' -Tag 'Fast' {
             # Destination file exists with content that differs from the
             # rendered source; baseline says we applied exactly that content.
             $appliedContent = 'applied content'
@@ -279,7 +308,9 @@ Describe 'DotfilesApply' {
     }
 
     Context 'Invoke-OSyncDotfilesApply - conflict safety' {
-        It 'excludes a locally modified file (baseline present) and records it in skipped' {
+        BeforeEach { Install-OTestChezmoiApplyMocks }
+
+        It 'excludes a locally modified file (baseline present) and records it in skipped' -Tag 'Fast' {
             $plainPath = Join-Path $script:DestDir '.plain.txt'
             [System.IO.File]::WriteAllText($plainPath, 'applied content', (New-Object System.Text.UTF8Encoding($false)))
             $appliedHash = Get-OSyncFileSha256 -Path $plainPath
@@ -304,7 +335,7 @@ Describe 'DotfilesApply' {
             $state.dotfiles.files.Keys | Should -Not -Contain '.plain.txt'
         }
 
-        It 'first run (no baseline): pre-existing different-content file is skipped + reported' {
+        It 'first run (no baseline): pre-existing different-content file is skipped + reported' -Tag 'Fast' {
             [System.IO.File]::WriteAllText((Join-Path $script:DestDir '.plain.txt'), 'user file', (New-Object System.Text.UTF8Encoding($false)))
 
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
@@ -312,7 +343,7 @@ Describe 'DotfilesApply' {
             $script:ApplyCalls[0] | Should -Not -Contain (Join-Path $script:DestDir '.plain.txt')
         }
 
-        It 'first run (no baseline): pre-existing file matching the source is safe (no-op)' {
+        It 'first run (no baseline): pre-existing file matching the source is safe (no-op)' -Tag 'Fast' {
             [System.IO.File]::WriteAllText((Join-Path $script:DestDir '.plain.txt'), 'rendered:.plain.txt', (New-Object System.Text.UTF8Encoding($false)))
 
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
@@ -320,14 +351,14 @@ Describe 'DotfilesApply' {
             $script:ApplyCalls[0] | Should -Contain (Join-Path $script:DestDir '.plain.txt')
         }
 
-        It 'missing target file is safe (chezmoi rebuilds it)' {
+        It 'missing target file is safe (chezmoi rebuilds it)' -Tag 'Fast' {
             # destination is empty - .plain.txt does not exist
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
             $report.skipped.Count | Should -Be 0
             $script:ApplyCalls[0] | Should -Contain (Join-Path $script:DestDir '.plain.txt')
         }
 
-        It 'broken template (cat fails) is excluded and recorded in failed' {
+        It 'broken template (cat fails) is excluded and recorded in failed' -Tag 'Fast' {
             Mock Get-OSyncChezmoiRenderedHash {
                 param($ChezmoiExe, $SourceDir, $ConfigFile, $PersistentState, $Destination, $TargetAbsPath)
                 $rel = $TargetAbsPath.Substring($Destination.Length).TrimStart('\')
@@ -344,7 +375,7 @@ Describe 'DotfilesApply' {
             $state.dotfiles.files.Keys | Should -Not -Contain '.plain.txt'
         }
 
-        It 'safe set EMPTY -> apply call skipped entirely, state still updated' {
+        It 'safe set EMPTY -> apply call skipped entirely, state still updated' -Tag 'Fast' {
             # minimal work copy: files only (no scripts/dirs), the only file
             # locally modified -> safe set would be empty.
             $script:ManagedOutput = ".plain.txt`n"
@@ -364,7 +395,9 @@ Describe 'DotfilesApply' {
     }
 
     Context 'Invoke-OSyncDotfilesApply - apply failures' {
-        It 'apply exit != 0 -> status failed, state NOT updated (retry next round)' {
+        BeforeEach { Install-OTestChezmoiApplyMocks }
+
+        It 'apply exit != 0 -> status failed, state NOT updated (retry next round)' -Tag 'Fast' {
             $script:ApplyExitCode = 1
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
             $report.status | Should -Be 'failed'
@@ -373,7 +406,7 @@ Describe 'DotfilesApply' {
             $state.dotfiles.lastSourceHash | Should -BeNullOrEmpty
         }
 
-        It 'apply timeout -> status failed, timedOut, state NOT updated' {
+        It 'apply timeout -> status failed, timedOut, state NOT updated' -Tag 'Fast' {
             $script:ApplyTimedOut = $true
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir
             $report.status | Should -Be 'failed'
@@ -384,7 +417,9 @@ Describe 'DotfilesApply' {
     }
 
     Context 'Invoke-OSyncDotfilesApply - WhatIf' {
-        It 'maps to dry-run and NEVER touches the state' {
+        BeforeEach { Install-OTestChezmoiApplyMocks }
+
+        It 'maps to dry-run and NEVER touches the state' -Tag 'Fast' {
             $report = Invoke-OSyncDotfilesApply -WorkDir $script:WorkDir -Config $script:Config -Destination $script:DestDir -WhatIf
             $report.status | Should -Be 'ok'
             $report.dryRun | Should -BeTrue
@@ -394,15 +429,75 @@ Describe 'DotfilesApply' {
         }
     }
 
+    Context 'Get-OSyncDotfilesConflictPlan - pure conflict matrix (0 mocks)' {
+        It 'treats missing targets, current==rendered and current==last-applied as safe' -Tag 'Fast' {
+            $candidates = @(
+                (New-OTestConflictCandidate -Rel 'missing.txt' -Exists $false),
+                (New-OTestConflictCandidate -Rel 'same-as-src.txt' -Exists $true -CurrentHash 'h-src' -RenderHash 'h-src'),
+                (New-OTestConflictCandidate -Rel 'same-as-baseline.txt' -Exists $true -CurrentHash 'h-old' -LastApplied 'h-old' -RenderHash 'h-new')
+            )
+            $p = Get-OSyncDotfilesConflictPlan -Candidates $candidates
+            $p.SafeTargets.Count | Should -Be 3
+            $p.SafeTargets | Should -Contain (Join-Path 'D:\dest' 'missing.txt')
+            $p.Skipped.Count | Should -Be 0
+            $p.Failed.Count | Should -Be 0
+        }
+
+        It 'skips first-run differing files and local edits differing from BOTH baseline and source' -Tag 'Fast' {
+            $candidates = @(
+                (New-OTestConflictCandidate -Rel 'first-run.txt' -Exists $true -CurrentHash 'user-hash' -LastApplied $null -RenderHash 'src-hash'),
+                (New-OTestConflictCandidate -Rel 'edited.txt' -Exists $true -CurrentHash 'local-edit' -LastApplied 'applied-hash' -RenderHash 'src-hash')
+            )
+            $p = Get-OSyncDotfilesConflictPlan -Candidates $candidates
+            $p.SafeTargets.Count | Should -Be 0
+            $p.Skipped.Count | Should -Be 2
+            $p.Skipped | Should -Contain 'first-run.txt'
+            $p.Skipped | Should -Contain 'edited.txt'
+            $p.SkippedDetails[1].current | Should -Be 'local-edit'
+            $p.SkippedDetails[1].lastApplied | Should -Be 'applied-hash'
+            $p.SkippedDetails[1].source | Should -Be 'src-hash'
+        }
+
+        It 'puts broken templates and failed script/dir mappings in Failed and never in SafeTargets' -Tag 'Fast' {
+            $p = Get-OSyncDotfilesConflictPlan -Candidates @(
+                (New-OTestConflictCandidate -Rel 'broken.txt' -RenderOk $false -RenderError 'template failed'),
+                (New-OTestConflictCandidate -Rel 'good.txt' -Exists $false)
+            ) -ScriptTargets @('D:\dest\hello.ps1') -ScriptFailed @([pscustomobject]@{ source = 's.ps1'; error = 'not managed' }) `
+              -DirTargets @('D:\dest\.confdir') -DirFailed @([pscustomobject]@{ source = 'd'; error = 'dir failed' })
+
+            $p.SafeTargets.Count | Should -Be 3
+            $p.SafeTargets[0] | Should -Be (Join-Path 'D:\dest' 'good.txt')
+            $p.SafeTargets | Should -Contain 'D:\dest\hello.ps1'
+            $p.SafeTargets | Should -Contain 'D:\dest\.confdir'
+            $p.Skipped.Count | Should -Be 0
+            $p.Failed.Count | Should -Be 3
+            $p.RenderFailed.Count | Should -Be 1
+            $p.Failed[0].target | Should -Be 'broken.txt'
+            $p.Failed[0].error | Should -Be 'template failed'
+        }
+
+        It 'returns an empty safe set when every managed file is skipped and there are no script/dir targets' -Tag 'Fast' {
+            $p = Get-OSyncDotfilesConflictPlan -Candidates @(
+                (New-OTestConflictCandidate -Rel 'only.txt' -Exists $true -CurrentHash 'user' -RenderHash 'src')
+            )
+            $p.SafeTargets.Count | Should -Be 0
+            $p.Skipped.Count | Should -Be 1
+            $p.Failed.Count | Should -Be 0
+        }
+    }
+
     Context 'Get-OSyncChezmoiManagedTargets' {
-        It 'parses managed output into normalized relative target paths' {
+        It 'parses managed output into normalized relative target paths' -Tag 'Fast' {
+            Mock Invoke-OSyncChezmoiTextCommand {
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Stdout = ".plain.txt`n.confdir/settings.txt`n"; Stderr = '' }
+            }
             $targets = Get-OSyncChezmoiManagedTargets -ChezmoiExe 'x' -SourceDir 's' -ConfigFile 'c' -PersistentState 'p' -Destination 'd'
             $targets | Should -Contain '.plain.txt'
             $targets | Should -Contain '.confdir\settings.txt'
             $targets.Count | Should -Be 2
         }
 
-        It 'throws when chezmoi managed fails' {
+        It 'throws when chezmoi managed fails' -Tag 'Fast' {
             Mock Invoke-OSyncChezmoiTextCommand {
                 return [pscustomobject]@{ ExitCode = 1; TimedOut = $false; Stdout = ''; Stderr = 'boom' }
             }
@@ -412,7 +507,7 @@ Describe 'DotfilesApply' {
     }
 
     Context 'Get-OSyncChezmoiSourceEntryTargets' {
-        It 'maps source paths to absolute target paths via target-path' {
+        It 'maps source paths to absolute target paths via target-path' -Tag 'Fast' {
             Mock Invoke-OSyncChezmoiTextCommand {
                 param($Arguments)
                 $idx = [Array]::IndexOf($Arguments, 'target-path')
@@ -425,7 +520,7 @@ Describe 'DotfilesApply' {
             $r.Failed.Count | Should -Be 0
         }
 
-        It 'records failed mappings instead of throwing' {
+        It 'records failed mappings instead of throwing' -Tag 'Fast' {
             Mock Invoke-OSyncChezmoiTextCommand {
                 param($Arguments)
                 $idx = [Array]::IndexOf($Arguments, 'target-path')
@@ -441,7 +536,7 @@ Describe 'DotfilesApply' {
             $r.Failed[0].source | Should -Be 'bad'
         }
 
-        It 'accepts an empty SourcePaths list (no scripts/dirs in the source)' {
+        It 'accepts an empty SourcePaths list (no scripts/dirs in the source)' -Tag 'Fast' {
             $r = Get-OSyncChezmoiSourceEntryTargets -ChezmoiExe 'x' -SourceDir 's' -ConfigFile 'c' -PersistentState 'p' -Destination 'd' -SourcePaths @()
             $r.Targets.Count | Should -Be 0
             $r.Failed.Count | Should -Be 0
@@ -458,35 +553,60 @@ Describe 'DotfilesApply - process plumbing' {
         . (Join-Path $PSScriptRoot '..\src\lib\State.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\DotfilesExport.ps1')
         . (Join-Path $PSScriptRoot '..\src\lib\DotfilesApply.ps1')
+
+        function Invoke-OTestInTempDir {
+            param([string]$TempDir, [scriptblock]$ScriptBlock)
+            $oldTmp = $env:TMP
+            $oldTemp = $env:TEMP
+            try {
+                $env:TMP = $TempDir
+                $env:TEMP = $TempDir
+                & $ScriptBlock
+            }
+            finally {
+                $env:TMP = $oldTmp
+                $env:TEMP = $oldTemp
+            }
+        }
     }
 
     Context 'Get-OSyncChezmoiRenderedHash - byte safety' {
-        It 'hashes the RAW redirected bytes (no text decoding in between)' {
+        It 'hashes the RAW redirected bytes (no text decoding in between)' -Tag 'Fast' {
+            $script:RedirectPaths = @()
             Mock Start-Process {
                 param($RedirectStandardOutput, $RedirectStandardError)
+                $script:RedirectPaths += @($RedirectStandardOutput, $RedirectStandardError)
                 # "hello" as raw bytes - exactly what the child would write
                 [System.IO.File]::WriteAllBytes($RedirectStandardOutput, [byte[]](0x68, 0x65, 0x6C, 0x6C, 0x6F))
                 return [pscustomobject]@{ ExitCode = 0 }
             }
-            $r = Get-OSyncChezmoiRenderedHash -ChezmoiExe 'x' -SourceDir 's' -ConfigFile 'c' -PersistentState 'p' -Destination 'd' -TargetAbsPath 't'
+            $r = Invoke-OTestInTempDir -TempDir $TestDrive -ScriptBlock {
+                Get-OSyncChezmoiRenderedHash -ChezmoiExe 'x' -SourceDir 's' -ConfigFile 'c' -PersistentState 'p' -Destination 'd' -TargetAbsPath 't'
+            }
             $r.Ok | Should -BeTrue
             $r.Hash | Should -Be '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+            $script:RedirectPaths.Count | Should -Be 2
+            @($script:RedirectPaths | Where-Object { -not $_.StartsWith($TestDrive) }).Count | Should -Be 0
+            @(Get-ChildItem -LiteralPath $TestDrive -Filter 'osync-cat-*' -File -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
 
-        It 'returns Ok=false with the stderr text when cat fails' {
+        It 'returns Ok=false with the stderr text when cat fails' -Tag 'Fast' {
             Mock Start-Process {
                 param($RedirectStandardOutput, $RedirectStandardError)
                 [System.IO.File]::WriteAllText($RedirectStandardError, 'template: function "bad" not defined', (New-Object System.Text.UTF8Encoding($false)))
                 return [pscustomobject]@{ ExitCode = 1 }
             }
-            $r = Get-OSyncChezmoiRenderedHash -ChezmoiExe 'x' -SourceDir 's' -ConfigFile 'c' -PersistentState 'p' -Destination 'd' -TargetAbsPath 't'
+            $r = Invoke-OTestInTempDir -TempDir $TestDrive -ScriptBlock {
+                Get-OSyncChezmoiRenderedHash -ChezmoiExe 'x' -SourceDir 's' -ConfigFile 'c' -PersistentState 'p' -Destination 'd' -TargetAbsPath 't'
+            }
             $r.Ok | Should -BeFalse
             $r.Error | Should -BeLike '*function "bad" not defined*'
+            @(Get-ChildItem -LiteralPath $TestDrive -Filter 'osync-cat-*' -File -ErrorAction SilentlyContinue).Count | Should -Be 0
         }
     }
 
     Context 'Invoke-OSyncChezmoiApply' {
-        It 'assembles apply --keep-going with the absolute target set' {
+        It 'assembles apply --keep-going with the absolute target set' -Tag 'Fast' {
             Mock Invoke-OSyncChezmoiTextCommand {
                 param($Arguments)
                 $script:CapturedArgs = $Arguments
@@ -500,7 +620,7 @@ Describe 'DotfilesApply - process plumbing' {
             $script:CapturedArgs | Should -Not -Contain '--force'
         }
 
-        It 'WhatIf maps to apply --dry-run --verbose (never --keep-going)' {
+        It 'WhatIf maps to apply --dry-run --verbose (never --keep-going)' -Tag 'Fast' {
             Mock Invoke-OSyncChezmoiTextCommand {
                 param($Arguments)
                 $script:CapturedArgs = $Arguments
@@ -512,7 +632,7 @@ Describe 'DotfilesApply - process plumbing' {
             $script:CapturedArgs | Should -Not -Contain '--keep-going'
         }
 
-        It 'propagates the timeout result' {
+        It 'propagates the timeout result' -Tag 'Fast' {
             Mock Invoke-OSyncChezmoiTextCommand {
                 return [pscustomobject]@{ ExitCode = -1; TimedOut = $true; Stdout = ''; Stderr = 'timed out' }
             }
@@ -522,7 +642,7 @@ Describe 'DotfilesApply - process plumbing' {
     }
 
     Context 'ConvertTo-OSyncQuotedArgs' {
-        It 'double-quotes every argument (space-safe)' {
+        It 'double-quotes every argument (space-safe)' -Tag 'Fast' {
             ConvertTo-OSyncQuotedArgs -ArgList @('a b', 'c') | Should -Be '"a b" "c"'
         }
     }

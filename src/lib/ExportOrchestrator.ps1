@@ -319,6 +319,45 @@ function Invoke-OSyncIncrementalPublish {
     return [pscustomobject]@{ published = $true; noOp = $false; indexCopied = $true; publishedCategories = $publishedCategories; plans = $plans }
 }
 
+function Get-OSyncExportCategorySelection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Category,
+
+        [Parameter(Mandatory = $true)]
+        $Categories
+    )
+
+    $requested = @($Category -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
+    $invalid = @($requested | Where-Object { $_ -notin @('winget', 'pip', 'npm', 'dotfiles') })
+    if ($invalid.Count -gt 0) {
+        throw "Export-OfflineRepo: unknown -Category value(s): '$($invalid -join ', ')' - valid values: winget,pip,npm,dotfiles."
+    }
+    $enabled = @($requested | Where-Object { $Categories.$_ })
+    return [pscustomobject]@{
+        Requested = $requested
+        Enabled   = $enabled
+    }
+}
+
+function Get-OSyncExportRefreshCategories {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [string[]]$Enabled,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipRuntime
+    )
+
+    $refreshCategories = @($Enabled | Where-Object { $_ -ne 'dotfiles' })
+    if (-not $SkipRuntime) { $refreshCategories += 'runtime' }
+    return $refreshCategories
+}
+
 function Invoke-OSyncExport {
     <#
     .SYNOPSIS
@@ -372,12 +411,9 @@ function Invoke-OSyncExport {
     }
 
     # --- parse -Category (comma separated) and intersect with config.categories ---
-    $requested = @($Category -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
-    $invalid = @($requested | Where-Object { $_ -notin @('winget', 'pip', 'npm', 'dotfiles') })
-    if ($invalid.Count -gt 0) {
-        throw "Export-OfflineRepo: unknown -Category value(s): '$($invalid -join ', ')' - valid values: winget,pip,npm,dotfiles."
-    }
-    $enabled = @($requested | Where-Object { $config.categories.$_ })
+    $selection = Get-OSyncExportCategorySelection -Category $Category -Categories $config.categories
+    $requested = @($selection.Requested)
+    $enabled = @($selection.Enabled)
 
     Write-OSyncLog -Category 'export' -Level Info -Message "export run starting (config '$ConfigPath', requested '$($requested -join ',')', enabled '$($enabled -join ',')')." -Config $config | Out-Null
 
@@ -449,8 +485,7 @@ function Invoke-OSyncExport {
     # runtime tool snapshot). Failures retain the normal category isolation,
     # but the publish gate must never accept a stale-manifest fallback.
     $refreshErrors = @{}
-    $refreshCategories = @($enabled | Where-Object { $_ -ne 'dotfiles' })
-    if (-not $SkipRuntime) { $refreshCategories += 'runtime' }
+    $refreshCategories = @(Get-OSyncExportRefreshCategories -Enabled $enabled -SkipRuntime:$SkipRuntime.IsPresent)
     foreach ($refreshCategory in $refreshCategories) {
         try {
             Invoke-OSyncManifestRefresh -Config $config -Category $refreshCategory
